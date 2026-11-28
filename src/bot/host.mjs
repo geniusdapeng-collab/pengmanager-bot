@@ -7,6 +7,7 @@ import { createBotCore } from "./core.mjs";
 import { createBotOperations, createDevConnector, loadOperationsCatalog } from "./operations.mjs";
 import { createBotBrowserService } from "./browser-service.mjs";
 import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability, inspectNative, readTaskIllustrations } from "./admin.mjs";
+import { quickTaskClaims } from "./quick-task.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
 import { createMeter } from "./meter.mjs";
@@ -100,13 +101,17 @@ export async function createBotHost({ env = process.env, settings = loadSettings
         return Boolean(browserTaskAuthorizes(core, ctx, { ...target, channelId: browserById.get(target.id)?.channelId })?.channel);
       },
     });
+    function publicFacts() {
+      const now = new Date();
+      return app.store.snapshot(["claims"]).claims.map(claim => publicEditorialClaim(claim, { now }))
+        .filter(claim => claim?.source.url.startsWith("https://"));
+    }
     handler = createBotHttp({ core, operations, browser, sources, ctx, ownerPasswordHash: passwordHash, origin,
       ...(real ? { validateCapability: input => deriveNativeCapability({ app, ctx, settings }, input) } : {}),
+      selectQuickTaskClaims: objective => quickTaskClaims(objective, publicFacts(), sources.registered),
       describeOnboarding() {
         const { accounts } = inspectNative(app);
-        const now = new Date();
-        const facts = app.store.snapshot(["claims"]).claims.map(claim => publicEditorialClaim(claim, { now }))
-          .filter(claim => claim?.source.url.startsWith("https://"));
+        const facts = publicFacts();
         return { modelReady: operations.modelReady,
           accounts: accounts.map(({ id, platformId, usable }) => ({ id, platformId, usable })),
           facts: facts.slice(-100).reverse().map(claim => ({ id: claim.id, label: claim.text.slice(0, 160) })),

@@ -8,6 +8,7 @@ import {
 } from './core-plans.mjs';
 import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedResponse } from "./draft-continuation.mjs";
 import { createEffectService } from './core-effects.mjs';
+import { quickMandate, quickTaskRequest } from './quick-task.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -237,28 +238,49 @@ export function createBotCore({
     row.next_run_at, row.next_report_at, row.config);
   }
 
+  // Called inside the acceptance transaction. The journal freezes the original
+  // authorization before either an advanced or a one-box task becomes visible.
+  function acceptMandate(id, ctx, request, makeConfig) {
+    const journalKey = `mandate:${id}:1`;
+    const prior = readJournal(ctx, journalKey);
+    if (prior) {
+      if (prior.kind !== 'mandate' || prior.data.requestHash !== hash(request)) fail(409, 'JOURNAL_CONFLICT', 'This mandate key already represents a different request.');
+      insertMandate(prior.data.row);
+    } else {
+      const at = now();
+      const config = normalizeMandate(makeConfig(at), at, catalog);
+      const row = { id, scope: ctx.scope, owner_id: ctx.actorId, version: 1, revocation_epoch: 0, state: 'active',
+        created_at: at, expires_at: config.expiresAt, next_run_at: config.schedule.intervalMs === null ? null : config.schedule.startsAt,
+        next_report_at: config.schedule.reportStartsAt, config: json(config) };
+      durable(ctx, journalKey, 'mandate', { row, requestHash: hash(request) }, at);
+      insertMandate(row);
+    }
+    pushEvent(ctx, 'mandate.created', { id, revision: 1 }, null, id);
+    return mandateRow(id, ctx);
+  }
+
   function createMandate(input, auth) {
     const ctx = identity(auth, ['owner']);
     assertOperational();
     object(input, 'mandate');
     return transaction(() => replay(ctx, 'mandate.create', input.idempotencyKey, input, () => {
       const id = `mandate-${hash([ctx.scope, ctx.actorId, input.idempotencyKey]).slice(0, 40)}`;
-      const journalKey = `mandate:${id}:1`;
-      const prior = readJournal(ctx, journalKey);
-      if (prior) {
-        if (prior.kind !== 'mandate' || prior.data.requestHash !== hash(input)) fail(409, 'JOURNAL_CONFLICT', 'This mandate key already represents a different request.');
-        insertMandate(prior.data.row);
-      } else {
-        const at = now();
-        const config = normalizeMandate(input, at, catalog);
-        const row = { id, scope: ctx.scope, owner_id: ctx.actorId, version: 1, revocation_epoch: 0, state: 'active',
-          created_at: at, expires_at: config.expiresAt, next_run_at: config.schedule.intervalMs === null ? null : config.schedule.startsAt,
-          next_report_at: config.schedule.reportStartsAt, config: json(config) };
-        durable(ctx, journalKey, 'mandate', { row, requestHash: hash(input) }, at);
-        insertMandate(row);
-      }
-      pushEvent(ctx, 'mandate.created', { id, revision: 1 }, null, id);
-      return mandateView(mandateRow(id, ctx));
+      return mandateView(acceptMandate(id, ctx, input, () => input));
+    }));
+  }
+
+  function createQuickTask(input, auth, selectClaimIds = () => []) {
+    const ctx = identity(auth, ['owner']);
+    assertOperational();
+    const request = quickTaskRequest(input);
+    const { objective, requestId } = request;
+    return transaction(() => replay(ctx, 'quick-task.create', requestId, request, () => {
+      assertNoPendingRevocation(ctx);
+      const mandateId = `mandate-${hash(['quick-task', ctx.scope, ctx.actorId, requestId]).slice(0, 40)}`;
+      const mandate = acceptMandate(mandateId, ctx, request, at => quickMandate(objective, at, selectClaimIds(objective)));
+      const task = acceptTask({ title: objective, kind: 'discover',
+        input: { opportunity: { title: objective }, provenance: 'owner_request' } }, mandate, 'quick-task:initial', ctx);
+      return { taskId: task.id, mandateId };
     }));
   }
 
@@ -1347,7 +1369,7 @@ export function createBotCore({
 
   const { restoreEffectEntry, effectView, budgetView, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
   return {
-    close: store.close, health, previewMandate, createMandate, listMandates, getMandate, renewMandate, revokeMandate,
+    close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate,
     ingestEvent, tick, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
     claim, heartbeat, checkpoint, report, recordException, listNotifications, ackNotification,
     restoreJournal, completeRecovery, ...effectApi,

@@ -1,5 +1,5 @@
 import { parseMandateDraft, stopMandateSelection } from "./mandate-draft.js";
-import { isTaskInProgress, notificationTitle } from "./dashboard.js";
+import { isTaskInProgress, notificationTitle, sameQuickTaskGoal } from "./dashboard.js";
 
 const apiRoot = "/api/bot/v1";
 const content = document.querySelector("#content");
@@ -49,6 +49,7 @@ const errorMessages = {
 const model = { session: null, dashboard: null, browser: null, view: null, viewer: null, details: new Map() };
 let refreshPromise;
 let editedForm;
+let quickFormCache;
 content.addEventListener("input", event => { editedForm = event.target.form; });
 
 const list = (value) => Array.isArray(value) ? value : [];
@@ -272,7 +273,8 @@ function showHome(data) {
     node("section", { class: "hero" },
       node("div", {}, node("h1", {}, "经营成果"),
         node("p", {}, next ? `下次已排运行 · ${date(next.nextRunAt ?? next.next_run_at)}` : "在这里查看已核验的交付、接下来要做的事，以及确需你处理的提醒。")),
-      navigateLink("建立经营委托", "mandates", "button")),
+      navigateLink("查看委托", "mandates", "button")),
+    quickTaskPanel(),
     node("div", { class: "stats", "aria-label": "当前经营记录" }, stats.map(([name, value]) =>
       node("div", { class: "stat" }, node("span", {}, name), node("strong", {}, String(value))))),
     node("div", { class: "columns" },
@@ -431,6 +433,109 @@ function setDuration(select, milliseconds, emptyValue) {
     select.append(node("option", { value }, label));
   }
   select.value = value;
+}
+
+function quickTaskPanel() {
+  const { workspaceId, projectId, ownerId } = model.session;
+  const key = "bot.quick-task:" + JSON.stringify([workspaceId, projectId, ownerId]);
+  if (quickFormCache?.key === key) return quickFormCache.element;
+
+  const objective = node("textarea", {
+    name: "quickObjective", required: "", maxlength: "1600", rows: "2",
+    placeholder: "例如，核对这条官方公告的更新内容，帮我决定是否升级。可以把公告链接一起贴在这里。",
+  });
+  const submit = node("button", { class: "button", type: "submit" }, "提交任务");
+  const status = node("p", { class: "message form-message", role: "status", hidden: "" });
+  const receipt = node("div", { class: "actions", role: "status", hidden: "" });
+  const form = node("form", { class: "form quick-task-form" },
+    field("你想做什么，希望达到什么目的？", objective),
+    node("div", { class: "quick-task-actions" },
+      node("p", { class: "description" }, "期限 7 天 · 整项预算上限 10 元 · 在工作台私下交付"),
+      submit), status, receipt);
+  let state = { draft: "", pending: null, taskId: null };
+  let sending = false;
+  function notice(text, isError = false) {
+    status.hidden = !text;
+    status.classList.toggle("error", isError);
+    status.textContent = text;
+  }
+  function remember() {
+    try {
+      sessionStorage.setItem(key, JSON.stringify(state));
+    } catch {
+      notice("浏览器暂存不可用。请保留这个标签页，直到取得回执。", true);
+    }
+  }
+  function sync() {
+    objective.value = state.draft;
+    objective.readOnly = sending;
+    submit.disabled = sending;
+    submit.textContent = sending ? "正在提交…" : sameQuickTaskGoal(state.draft, state.pending) ? "重试原任务" : "提交任务";
+    receipt.hidden = !state.taskId;
+    receipt.replaceChildren();
+    if (state.taskId) {
+      const id = state.taskId;
+      receipt.append(node("span", {}, "任务已接收。"), button("查看这项任务", async () => {
+        location.hash = "tasks";
+        await openDetail(`/tasks/${encodeURIComponent(id)}`, "任务详情", id);
+      }));
+    }
+  }
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    if (saved && typeof saved.draft === "string") {
+      state = { draft: saved.draft, pending: saved.pending || null, taskId: label(saved.taskId) || null };
+      if (state.pending) notice("上次提交尚未取得回执。重试会核对同一项任务。");
+    }
+  } catch {
+    notice("未能读取本标签页暂存的任务。请先到任务列表核对上次的提交。", true);
+  }
+  sync();
+  objective.addEventListener("input", () => {
+    objective.setCustomValidity("");
+    state.draft = objective.value;
+    const retry = sameQuickTaskGoal(state.draft, state.pending);
+    submit.textContent = retry ? "重试原任务" : "提交任务";
+    notice(state.pending && !retry ? "上次提交尚待核对。修改后的目标将作为新任务提交。" : "");
+    remember();
+  });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (sending) return;
+    const text = objective.value.trim();
+    if (!text) {
+      objective.setCustomValidity("请写下你的目标。");
+      objective.reportValidity();
+      return;
+    }
+    state.draft = objective.value;
+    if (!sameQuickTaskGoal(text, state.pending)) state.pending = { objective: text, requestId: crypto.randomUUID() };
+    sending = true;
+    notice("");
+    remember();
+    sync();
+    try {
+      const result = await http("/quick-tasks", state.pending, { idempotencyKey: state.pending.requestId });
+      if (!label(result.taskId) || !label(result.mandateId)) throw localError("工作台未返回任务编号。");
+      state = { draft: "", pending: null, taskId: result.taskId };
+      if (editedForm === form) editedForm = null;
+      remember();
+      await refresh({ preserveEdits: true });
+    } catch (error) {
+      // A rejected retry can follow a successful submission whose reply was lost.
+      const detail = error.status >= 400 && error.status < 500 ? error.message :
+        "尚未取得回执。点“重试原任务”可核对同一次提交。";
+      notice(detail, true);
+      if (error.status === 401) showMessage(detail, true);
+    } finally {
+      sending = false;
+      sync();
+    }
+  });
+  const element = panel("交办任务", form);
+  element.classList.add("quick-task-panel");
+  quickFormCache = { key, element };
+  return element;
 }
 
 function mandateForm(data) {
@@ -606,7 +711,10 @@ function quickStopForm(mandates, now) {
 function showMandates(data) {
   const mandates = list(data.mandates);
   return [
-    heading("经营委托", "给主 BOT 一个目标、预算和可执行范围。预览后签发，之后可随时撤销。"),
+    heading("经营委托"),
+    quickTaskPanel(),
+    node("details", { class: "panel advanced-form" },
+      node("summary", {}, "高级委托 · 自定义预算、时间和权限"), mandateForm(data)),
     node("div", { class: "columns" },
       node("div", { class: "stack" }, panel("我的委托", feed(mandates, (row) => {
         const id = identifier(row);
@@ -623,8 +731,8 @@ function showMandates(data) {
         return item(label(row.objective ?? row.config?.objective ?? row.title) || id,
           date(row.nextRunAt ?? row.next_run_at), namedState(status), actions);
       }, empty("暂无经营委托", "保存后可在这里查看范围、下一次运行和结果。"))),
-      panel("快速停发", quickStopForm(mandates, data.now ?? Date.now()))),
-      node("div", { class: "stack" }, panel("建立委托", mandateForm(data)), mandateInventory(data))),
+      node("details", { class: "panel advanced-form" }, node("summary", {}, "快速停发"), quickStopForm(mandates, data.now ?? Date.now()))),
+      mandateInventory(data)),
     renderDetail("委托结果"),
   ];
 }
@@ -888,13 +996,14 @@ function showTasks(data) {
       showMessage("提醒已标记为已读。");
     })))) : null;
   return [
-    heading("任务", "查看实际状态、当前阻塞、回执和已发出的工作。"),
+    heading("任务"),
+    quickTaskPanel(),
     node("div", { class: "columns" },
       panel("任务列表", feed(tasks, (row) => item(label(row.title) || identifier(row),
         [identifier(row), date(row.createdAt ?? row.updatedAt)].filter(Boolean).join(" · "),
         namedState(row.state ?? row.status), identifier(row) && taskControls(identifier(row), row)),
-      empty("暂无任务", "信源或计划触发后会显示对应任务。"))),
-      node("div", { class: "stack" }, panel("登记一个真实信源", eventForm(list(data.mandates).filter((row) => (row.state ?? row.status) === "active"))), reminders)),
+      empty("暂无任务", "提交后可在这里看进度和结果。"))),
+      node("div", { class: "stack" }, node("details", { class: "panel advanced-form" }, node("summary", {}, "登记一个真实信源"), eventForm(list(data.mandates).filter((row) => (row.state ?? row.status) === "active"))), reminders)),
     renderDetail("任务详情"),
   ];
 }
@@ -1066,7 +1175,7 @@ window.addEventListener("message", (event) => {
   }
 });
 refreshButton.addEventListener("click", () => {
-  if (editedForm?.isConnected && !window.confirm("刷新会清除当前未提交的表单内容。继续刷新吗？")) return;
+  if (editedForm?.isConnected && !editedForm.matches(".quick-task-form") && !window.confirm("刷新会清除当前未提交的表单内容。继续刷新吗？")) return;
   showMessage("");
   refresh();
 });

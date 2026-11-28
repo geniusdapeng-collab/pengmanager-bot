@@ -288,3 +288,26 @@ test('the original owner reads a distinct unapproved revision from the task with
   task.steps[1].draftContinuation.sourceStepId = 'different-prepare';
   assert.equal((await request(path, { headers })).status, 409);
 });
+
+test('one-box HTTP acceptance is owner-only and duplicate concurrent submissions create a single queued task', async t => {
+  const { request, origin, login, core } = await host(t);
+  const path = '/api/bot/v1/quick-tasks';
+  const body = { objective: '核对最新材料并给我出处', requestId: 'quick-concurrent' };
+  const headers = { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': body.requestId };
+  const send = (headers, value = body) => request(path, { method: 'POST', headers, body: JSON.stringify(value) });
+  assert.equal((await send(headers)).status, 401);
+  const auth = await login();
+  assert.equal((await send({ ...headers, Cookie: auth.cookie })).status, 403);
+  const authorized = writeHeaders(origin, auth, body.requestId);
+  const replies = await Promise.all([send(authorized), send(authorized)]);
+  assert.deepEqual(replies.map(r => r.status), [202, 202]);
+  const [first, repeated] = await Promise.all(replies.map(r => r.json()));
+  assert.deepEqual(first, repeated);
+  assert.deepEqual(Object.keys(first).sort(), ['mandateId', 'taskId']);
+  assert.equal(core.getTask(first.taskId, owner).state, 'queued');
+  assert.equal(core.listTasks(owner).length, 1);
+  assert.equal(core.listMandates(owner).length, 1);
+  assert.equal((await send(authorized, { ...body, objective: 'different' })).status, 409);
+  assert.equal((await send(authorized, { ...body, allowedActions: ['publish'] })).status, 422);
+  assert.equal((await send({ ...authorized, Origin: 'https://wrong.example' })).status, 403);
+});
