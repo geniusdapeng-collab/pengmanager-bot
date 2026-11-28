@@ -98,6 +98,13 @@ h3 { font-size: .98rem; }
 .field small { font-weight: 450; color: var(--muted); }
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
 .form .actions { justify-content: start; }
+.quick-task-panel, .advanced-form { margin-bottom: 1rem; }
+.quick-task-actions { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
+.quick-task-actions .description { margin: 0; }
+.quick-task-form .actions { font-size: .87rem; }
+.advanced-form summary { cursor: pointer; color: var(--forest); font-weight: 690; font-size: .87rem; }
+.advanced-form summary:hover { text-decoration: underline; }
+.advanced-form[open] > summary { margin-bottom: 1rem; }
 .message { margin-bottom: 1rem; padding: .68rem .85rem; border-radius: 8px; font-size: .86rem; background: var(--wash); }
 .message.error { background: var(--warm); color: var(--warning); }
 .form-message { margin: 0; }

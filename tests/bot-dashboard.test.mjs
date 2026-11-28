@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isTaskInProgress, notificationTitle } from "../public/bot/dashboard.js";
+import { isTaskInProgress, notificationTitle, sameQuickTaskGoal } from "../public/bot/dashboard.js";
 
 test("active task feed and count can exclude every terminal state before pagination", () => {
   const history = ["expired", "cancelled", "succeeded", "failed", "partial", "paused", "queued", "running",
@@ -17,4 +17,13 @@ test("weekly notification titles are readable on the home and task pages", () =>
   assert.equal(notificationTitle({ title: "weekly_report" }), "经营周报");
   assert.equal(notificationTitle({ kind: "weekly_report", title: "本周交付" }), "本周交付");
   assert.equal(notificationTitle({ kind: "some_internal_event" }), "经营提醒");
+});
+
+test("a restored pending quick task is reused only for its original goal", () => {
+  const pending = { objective: "  核对公告\n 并写提纲", requestId: "existing-request" };
+  assert.equal(sameQuickTaskGoal("核对公告 并写提纲", pending), true);
+  assert.equal(sameQuickTaskGoal("核对公告并另写一篇", pending), false);
+  for (const invalid of [null, {}, { objective: "核对公告", requestId: "" }, { objective: null, requestId: "x" }]) {
+    assert.equal(sameQuickTaskGoal("核对公告", invalid), false);
+  }
 });

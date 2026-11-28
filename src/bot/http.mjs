@@ -161,7 +161,7 @@ function browserUnavailable() {
 
 export function createBotHttp({
   core, operations, browser, sources, ctx, ownerAuth, ownerPassword, ownerPasswordHash,
-  origin, clock = Date.now, onError, validateCapability, readIllustrations, describeOnboarding, readProviderReceipt, readReviewedRevision,
+  origin, clock = Date.now, onError, validateCapability, readIllustrations, describeOnboarding, readProviderReceipt, readReviewedRevision, selectQuickTaskClaims,
 } = {}) {
   const target = configuredOrigin(origin);
   const role = identity({ ...ctx, role: ctx?.role ?? 'owner' }, ['owner']);
@@ -344,6 +344,10 @@ export function createBotHttp({
     method(request, 'POST', 'PATCH', 'DELETE');
     sessions.requireCsrf(request, session);
     const input = writeInput(request, await parseJson(request));
+    if (path === '/quick-tasks') {
+      method(request, 'POST');
+      return sendJson(response, 202, core.createQuickTask(input, role, selectQuickTaskClaims));
+    }
     if (path === '/mandates/preview') {
       method(request, 'POST');
       return sendJson(response, 200, core.previewMandate(input, role));
