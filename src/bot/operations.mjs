@@ -8,7 +8,7 @@ import { compareGeoRounds, createGeoBotAdapter, normalizeGeoScope } from './oper
 import { describeChannelExceptions, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
-import { buildNewsBrief, isNewsBrief } from './news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -22,7 +22,7 @@ const SHA = /^[a-f0-9]{64}$/u;
 const PENDING_REVIEW = new Set(['AI_APPROVAL_PENDING', 'AI_APPROVAL_WORKER_REQUIRED',
   'AI_APPROVAL_PROVIDER_BALANCE', 'AI_APPROVAL_PROVIDER_RATE_LIMIT']);
 const BLOCKED_CODES = new Set([
-  'BUDGET_EXCEEDED', 'BUDGET_CURRENCY_MISMATCH', 'MODEL_COST_AUTHORIZATION_REQUIRED',
+  'NEWS_SITE_SCOPE_CHANGED', 'BUDGET_EXCEEDED', 'BUDGET_CURRENCY_MISMATCH', 'MODEL_COST_AUTHORIZATION_REQUIRED',
   'DEV_AUTHORIZATION_EXPIRED', 'DEV_IDENTITY_MISMATCH', 'GEO_PROVIDER_UNCONFIGURED',
   'AI_APPROVAL_WORKER_REQUIRED', 'PUBLIC_CLAIM_REQUIRED', 'BOT_SOURCE_UNAVAILABLE',
   'NATIVE_DESTINATION_NOT_READY', 'NATIVE_ACCOUNT_NOT_READY', 'NATIVE_EDITION_CHANGED',
@@ -101,7 +101,7 @@ export function createOpportunityInbox(directory) {
 export function createBotOperations({
   nativeApp, mode = 'real', catalog, dev = null, native, geo,
   clock = Date.now, modelReady = false, geoConfigured = false, geoDeploymentProfile,
-  sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, perRequestMetering = false,
+  newsSite, sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, perRequestMetering = false,
 } = {}) {
   modeOf(mode);
   const resolvedNative = native ?? createNativeBotAdapter({
@@ -114,7 +114,7 @@ export function createBotOperations({
   }
   const readOpportunity = resolveOpportunity ?? (sourceInbox ? createOpportunityInbox(sourceInbox) : null);
   return Object.freeze({
-    mode, clock, catalog: catalog ?? loadOperationsCatalog(), native: resolvedNative, dev, geo: observation,
+    mode, clock, newsSite, catalog: catalog ?? loadOperationsCatalog(), native: resolvedNative, dev, geo: observation,
     modelReady: modelReady || mode === 'fixture', readOpportunity, costPolicy, perRequestMetering,
     semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate, readNewsFacts,
     readApproval: nativeApp?.contentDirector?.aiApproval?.readExisting?.bind(nativeApp.contentDirector.aiApproval),
@@ -243,6 +243,36 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     step.output = { newsBrief };
   }
   if (task.requiredOutcomes.some(goal => goal.outcome === 'public')) {
+    const signedSite = mandate.trustScope.newsSite;
+    if (signedSite && operations.newsSite) {
+      // Once a signature exists the site will only accept its original bytes.
+      const signed = operations.newsSite.readOrder(mandate.id,task.id);
+      const edition = signed ? signed.brief : websiteEditionFor(newsBrief);
+      if (!edition) return hold(core,step,auth,operations,{newsBrief, code:'NEWS_EDITORIAL_REVIEW_REQUIRED'});
+      const output = { newsBrief, ...(edition.digest !== newsBrief.digest ? {publicationEdition:edition} : {}) };
+      const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
+        reserve:async (orderHash,limitMinor) => {
+          const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,
+            requestHash:orderHash,currency:'CNY',reservedMinor:limitMinor },auth);
+          const dispatch = core.markCostDispatched({id:step.id,epoch:step.epoch,costId:reservation.id},auth);
+          if (dispatch.state === 'settled') return { costId:reservation.id,settled:true };
+          return { costId:reservation.id,settled:false };
+        },
+        settle:async (costId,orderHash,cost) => core.settleCost({costId,status:'settled',actualMinor:cost.actualMinor,
+          evidenceRef:cost.receiptRef,providerRef:orderHash},auth),
+        assertAuthorized:async () => {
+        const current = core.getMandate(mandate.id,auth);
+        if (current.state !== 'active' || current.revision !== mandate.revision ||
+            current.trustScope.newsSite?.fingerprint !== signedSite.fingerprint) {
+          fail(409,'NEWS_SITE_SCOPE_CHANGED','官网投稿授权已变更。');
+        }
+        await core.checkpoint({id:step.id,epoch:step.epoch,output},auth);
+      } });
+      if (decision.state === 'public_verified') {
+        return report(core,step,auth,'succeeded',{ ...output,newsPublication:decision,dataMode:operations.mode });
+      }
+      return hold(core,step,auth,operations,{ ...decision,...output });
+    }
     const hasTarget = mandate.allowedActions.some(action => action.action === 'publish' && action.visibility === 'public');
     return hold(core, step, auth, operations, { newsBrief,
       code: hasTarget ? 'NEWS_PUBLICATION_READBACK_REQUIRED' : 'NEWS_PUBLICATION_TARGET_REQUIRED' });

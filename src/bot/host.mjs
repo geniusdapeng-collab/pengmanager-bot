@@ -8,6 +8,7 @@ import { createBotOperations, createDevConnector, loadOperationsCatalog } from "
 import { createBotBrowserService } from "./browser-service.mjs";
 import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability, inspectNative, readTaskIllustrations } from "./admin.mjs";
 import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
+import { createNewsSubmission } from "./news-submission.mjs";
 import { createNewsFactReader, deliveredNewsUrls } from "./news-sources.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
@@ -49,8 +50,12 @@ export async function createBotHost({ env = process.env, settings = loadSettings
   let checkGeo = () => ({ ready: false });
   let app, daemon, server, stopOnce, meter;
   const readProviderReceipt = id => readRecord(join(dataDir, "provider-receipts", id + ".json"));
+  const newsOrigin = env.BOT_NEWS_SITE_ORIGIN ?? settings.newsSiteOrigin;
+  const newsSite = real && newsOrigin ? createNewsSubmission({
+    directory: privateDirectory(join(dataDir, 'news-site')), origin: newsOrigin,
+  }) : null;
   const core = createBotCore({ dbPath: join(dataDir, "bot.sqlite"), channels: catalog, mode, journal,
-    readProviderReceipt,
+    readProviderReceipt, readNewsPublication: newsSite?.readVerified, readNewsOrder: newsSite?.readOrder,
     readTruncatedRevision: id => truncatedNativeRevision(app?.store.snapshot(["contentDirectorJobs", "contentDirectorSteps"]), id),
     providerQuotaFingerprint: id => settings.taskProviderQuota?.taskIds.includes(id) ? meter?.quotaFingerprint : null,
     recoveryMode: env.BOT_RECOVERY === "1", geoPreflight: scope => checkGeo(scope) });
@@ -82,7 +87,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
       resolveClaims: ids => operations.native.resolveClaims(ids),
       usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });
-    const operations = createBotOperations({ readNewsFacts, nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
+    const operations = createBotOperations({ readNewsFacts, newsSite, nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
       illustrationInbox: privateDirectory(join(dataDir, "illustrations")), modelReady: Boolean(apiKey && meter.ready),
       geoDeploymentProfile: settings.geoProfile, geoConfigured: Boolean(apiKey && meter.ready), registerCandidate: registrationFromFeeds({ sources, app, approval }), perRequestMetering: true });
     checkGeo = ({ provider, queryIds, currency }) => {

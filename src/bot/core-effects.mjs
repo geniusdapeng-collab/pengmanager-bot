@@ -35,7 +35,7 @@ function evidenceUrl(value, mode, visibility) {
 
 export function createEffectService({
   store, mode, catalog, now, rowStep, taskRow, mandateRow, assertOperational, assertNoPendingRevocation,
-  requireLiveTask, assertLease, ownerId, capable, lookupGrant, pushEvent, addStep, replay, readJournal, durable, projectTask, raiseException, geoPreflight,
+  requireLiveTask, assertLease, ownerId, readNewsOrder, capable, lookupGrant, pushEvent, addStep, replay, readJournal, durable, projectTask, raiseException, geoPreflight,
 }) {
   const { get, run, all, transaction } = store;
   const geo = createGeoFunding({ store, mode, now, preflight: geoPreflight });
@@ -629,6 +629,26 @@ export function createEffectService({
     return all('SELECT * FROM costs WHERE scope = ? ORDER BY rowid DESC LIMIT 500', ctx.scope).map(costView);
   }
 
+  function contentCostAuthorized(step, task, mandate) {
+    if (mandate.version === task.mandate_version) return true;
+    if (step.kind !== 'discover' || !parse(task.commitments).some(g => g.id === 'daily-news-brief' && g.outcome === 'result')) return false;
+    // Binding the site changes no content terms. Preserve the already accepted
+    // issue's model budget only across an unbroken series of site-only revisions.
+    const changes = get(`SELECT count(DISTINCT json_extract(data,'$.revision')) AS n FROM events
+      WHERE mandate_id = ? AND type = 'mandate.news_site_changed' AND json_extract(data,'$.revision') BETWEEN ? AND ?`,
+      mandate.id, task.mandate_version + 1, mandate.version);
+    return changes.n === mandate.version - task.mandate_version;
+  }
+
+  function authorizedSiteOrder(step, task, mandate, reference, amount) {
+    const grant = parse(mandate.config).trustScope.newsSite;
+    const order = readNewsOrder?.(mandate.id,task.id);
+    const output = parse(step.output ?? '{}');
+    return step.kind === 'discover' && grant && order && reference === order.hash && order.origin === grant.origin &&
+      amount === order.limitMinor && amount <= grant.reviewLimitMinor &&
+      order.digest === (output.publicationEdition ?? output.newsBrief)?.digest;
+  }
+
   function reserveCost(input, auth, admitProvider) {
     const ctx = identity(auth, WORK);
     object(input, 'cost reservation');
@@ -637,7 +657,9 @@ export function createEffectService({
       const step = assertLease(rowStep(input.id ?? input.stepId, ctx), input.epoch, ctx, at);
       const task = taskRow(step.task_id, ctx);
       const mandate = requireLiveTask(task, ctx, step.kind === 'observe' ? 'observe' : 'prepare', at);
-      if (mandate.version !== task.mandate_version) fail(409, 'COST_AUTHORIZATION_STALE', 'The task was accepted under another mandate revision.');
+      const siteCost = input.provider === 'signed_editorial_submission';
+      const currentGrant = siteCost ? authorizedSiteOrder(step,task,mandate,input.requestHash,input.reservedMinor) : contentCostAuthorized(step,task,mandate);
+      if (!currentGrant) fail(409, 'COST_AUTHORIZATION_STALE', 'The task was accepted under another mandate revision.');
       const requestKey = key(input.requestKey ?? input.idempotencyKey);
       const id = `cost-${hash([ctx.scope, task.id, step.id, requestKey]).slice(0, 42)}`;
       const amount = integer(input.reservedMinor, 'reservedMinor', 1, 1_000_000_000);
@@ -662,7 +684,7 @@ export function createEffectService({
       const geoCommitmentId = geo.reservedForStep(mandate, step, amount, budget, at);
       if (!geoCommitmentId && amount > budget.availableMinor) fail(409, 'BUDGET_EXCEEDED', 'Available authorization does not cover this reservation.', budget);
       const provider = string(input.provider, 'provider', 160, true);
-      const nativeOrderRef = provider === 'native_signed_order' ? sha(input.requestHash, 'native signed order evidence hash') : null;
+      const nativeOrderRef = ['native_signed_order','signed_editorial_submission'].includes(provider) ? sha(input.requestHash, 'native signed order evidence hash') : null;
       const data = { requestKey, requestHash, provider, nativeOrderRef, geoCommitmentId, epoch: step.epoch,
         ...(providerTokenHold ? { providerTokenHold } : {}),
         reservedBy: ctx.actorId, reservedRole: ctx.role, reservedAt: at };
@@ -697,7 +719,7 @@ export function createEffectService({
       assertNoPendingRevocation(ctx);
       const data = parse(row.data);
       if (row.step_id !== step.id || row.mandate_id !== mandate.id || data.epoch !== step.epoch || data.reservedBy !== ctx.actorId ||
-        task.mandate_version !== mandate.version) {
+        (data.provider === 'signed_editorial_submission' ? !authorizedSiteOrder(step,task,mandate,data.nativeOrderRef,row.reserved) : !contentCostAuthorized(step,task,mandate))) {
         fail(409, 'COST_AUTHORIZATION_STALE', 'This reservation cannot be dispatched by an old lease or mandate revision.');
       }
       const availability = budgetView(mandate, at);

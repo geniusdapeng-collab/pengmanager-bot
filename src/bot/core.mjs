@@ -10,7 +10,7 @@ import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedRe
 import { createEffectService } from './core-effects.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
-import { isNewsBrief } from './news-brief.mjs';
+import { isNewsBrief, websiteEditionFor } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -45,7 +45,7 @@ const QUEUE_AGE_MS = 60 * 60_000;
 const QUEUE_DEADLINE_MS = 4 * 60 * 60_000;
 
 export function createBotCore({
-  dbPath = ':memory:', clock = Date.now, mode = 'fixture', channels, journal = null, recoveryMode = false, geoPreflight, readProviderReceipt, providerQuotaFingerprint, readTruncatedRevision,
+  dbPath = ':memory:', clock = Date.now, mode = 'fixture', channels, journal = null, recoveryMode = false, geoPreflight, readProviderReceipt, readNewsPublication, readNewsOrder, providerQuotaFingerprint, readTruncatedRevision,
 } = {}) {
   if (typeof clock !== 'function') fail(422, 'INVALID_CLOCK', 'A synchronous clock function is required.');
   modeOf(mode);
@@ -303,6 +303,35 @@ export function createBotCore({
         next_report_at: incoming.schedule ? config.schedule.reportStartsAt : prior.next_report_at, config: json(config) };
       commitMandateRevision(ctx, row, input, 'mandate.renewed', at);
       return mandateView(mandateRow(id, ctx));
+    }));
+  }
+
+  function configureNewsSite(id, input, binding, auth) {
+    const ctx = identity(auth, ['owner']);
+    assertOperational();
+    return transaction(() => replay(ctx, `mandate.news-site:${id}`, input.idempotencyKey, input, () => {
+      assertNoPendingRevocation(ctx);
+      const prior = mandateRow(id,ctx,true);
+      assertRevision(prior,input);
+      assertActive(prior);
+      const config = parse(prior.config);
+      if (binding && (!newsBriefContract(config)?.publicationRequested || binding.origin !== input.origin ||
+          !/^[a-f0-9]{64}$/u.test(binding.fingerprint))) fail(422,'NEWS_SITE_SCOPE_CHANGED','委托必须明确要求对外发布每日资讯。');
+      if (binding) config.trustScope.newsSite = binding;
+      else delete config.trustScope.newsSite;
+      const at = now();
+      const row = {...prior,version:prior.version+1,revocation_epoch:prior.revocation_epoch+1,config:json(config)};
+      commitMandateRevision(ctx,row,input,'mandate.news_site_changed',at);
+      if (binding) {
+        for (const task of all(`SELECT DISTINCT t.* FROM tasks t JOIN steps s ON s.task_id = t.id
+          WHERE t.mandate_id = ? AND t.state = 'waiting_input' AND s.state = 'waiting_input' AND s.kind = 'discover'
+            AND (t.deadline_at IS NULL OR t.deadline_at > ?) AND json_extract(s.output,'$.newsBrief.digest') IS NOT NULL
+            AND json_extract(s.output,'$.code') IN ('NEWS_PUBLICATION_TARGET_REQUIRED','NEWS_PUBLICATION_READBACK_REQUIRED','NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_SCOPE_CHANGED')`,id,at)) {
+          run("UPDATE steps SET state = 'queued',due_at = ? WHERE task_id = ? AND kind = 'discover' AND state = 'waiting_input'",at,task.id);
+          projectTask(task,ctx);
+        }
+      }
+      return mandateView(mandateRow(id,ctx));
     }));
   }
 
@@ -599,6 +628,10 @@ export function createBotCore({
     if (item.outcome === 'prepared') {
       return planView(task.id).some(row => (!item.channelId || row.channelId === item.channelId) && row.packageHash && row.reviewState === 'passed');
     }
+    if (item.outcome === 'public' && (!item.channelId || item.channelId === 'official-site') &&
+        parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL)) {
+      return Boolean(get("SELECT seq FROM events WHERE task_id = ? AND type = 'news.site_verified' LIMIT 1",task.id));
+    }
     const effects = all("SELECT * FROM effects WHERE task_id = ? AND state = 'verified'", task.id);
     return effects.some(effect => (!item.channelId || effect.channel_id === item.channelId) &&
       (item.outcome === 'public' ? parse(effect.settlement).visibility === 'public' : parse(effect.settlement).visibility !== 'public'));
@@ -659,8 +692,10 @@ export function createBotCore({
 
   function cancelLeases(task, ctx, at, next) {
     const keepObservations = next === 'expired';
-    const leasedSteps = all("SELECT * FROM steps WHERE task_id = ? AND state = 'leased' AND kind != 'reconcile' AND (? = 0 OR kind != 'observe')",
-      task.id, Number(keepObservations));
+    const leasedSteps = all(`SELECT s.* FROM steps s WHERE s.task_id = ? AND s.kind != 'reconcile' AND (? = 0 OR s.kind != 'observe')
+      AND (s.state = 'leased' OR (s.state IN ('queued','paused','waiting_input') AND EXISTS (
+        SELECT 1 FROM costs c WHERE c.step_id = s.id AND c.state = 'dispatched' AND json_extract(c.data,'$.provider') = 'signed_editorial_submission'
+      )))`, task.id, Number(keepObservations));
     for (const step of leasedSteps) markUncertain(step, task, ctx, at, 'stopped');
     const blockedState = next === 'paused' ? 'paused' : 'cancelled';
     run(`UPDATE steps SET state = ?, lease_until = NULL, holder = NULL
@@ -696,15 +731,18 @@ export function createBotCore({
   function nativePendingCosts(input, step, ctx, status) {
     const ids = [...new Set(objects(input.pendingCostIds ?? [], 'pendingCostIds', 12).map(id => identifier(id, 'costId')))];
     if (ids.length && status !== 'retry') fail(422, 'PENDING_COST_RETRY_ONLY', 'A signed order can remain pending only during an explicit retry.');
+    const pending = [];
     for (const id of ids) {
       const row = get("SELECT * FROM costs WHERE scope = ? AND id = ? AND step_id = ? AND state = 'dispatched'", ctx.scope, id, step.id);
       const data = row && parse(row.data);
-      if (!data || data.provider !== 'native_signed_order' || data.reservedRole !== ctx.role && data.reservedBy !== ctx.actorId ||
+      const siteOrder = data?.provider === 'signed_editorial_submission' && input.output?.siteOrderHash === data.nativeOrderRef;
+      if (!data || (!siteOrder && data.provider !== 'native_signed_order') || data.reservedRole !== ctx.role && data.reservedBy !== ctx.actorId ||
         !/^[a-f0-9]{64}$/u.test(data.nativeOrderRef ?? '')) {
         fail(409, 'NATIVE_ORDER_BINDING_REQUIRED', 'Only this step’s previous exact signed order may remain pending.');
       }
+      if (siteOrder || step.epoch < 5) pending.push(id);
     }
-    return step.epoch >= 5 ? [] : ids;
+    return pending;
   }
 
   function recoverLeases(ctx, at) {
@@ -720,7 +758,9 @@ export function createBotCore({
     const expired = all("SELECT * FROM steps WHERE scope = ? AND state = 'leased' AND lease_until <= ?", ctx.scope, at);
     for (const step of expired) {
       const task = taskRow(step.task_id, ctx);
-      const uncertain = markUncertain(step, task, ctx, at, 'lease_expired');
+      const siteOrder = step.kind === 'discover' && readNewsOrder?.(task.mandate_id,task.id);
+      const replayable = siteOrder ? all("SELECT id FROM costs WHERE step_id = ? AND state = 'dispatched' AND json_extract(data,'$.provider') = 'signed_editorial_submission' AND json_extract(data,'$.nativeOrderRef') = ?",step.id,siteOrder.hash).map(row=>row.id) : [];
+      const uncertain = markUncertain(step, task, ctx, at, 'lease_expired',replayable);
       run('UPDATE steps SET state = ?, due_at = ?, holder = NULL, lease_until = NULL WHERE id = ?',
         uncertain && step.kind !== 'reconcile' ? 'needs_reconcile' : 'queued', at, step.id);
       pushEvent(ctx, 'worker.lease_expired', { stepId: step.id, epoch: step.epoch, uncertain }, task, task.mandate_id, at);
@@ -925,7 +965,7 @@ export function createBotCore({
       let state = status;
       let due = step.due_at;
       if (status === 'retry') {
-        const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SOURCE_MATERIAL_PENDING', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
+        const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_RECEIPT_PENDING','NEWS_SITE_READBACK_PENDING','NEWS_SOURCE_MATERIAL_PENDING', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
           'SIGNED_ILLUSTRATIONS_REQUIRED', 'CONTENT_JOB_BUSY', 'AI_APPROVAL_PROVIDER_RATE_LIMIT'].includes(input.output?.code);
         state = step.epoch >= 5 && !awaitsOriginal ? 'failed' : 'queued';
         due = input.retryAt === undefined ? at + 10_000 : instant(input.retryAt, 'retryAt');
@@ -942,6 +982,27 @@ export function createBotCore({
         const known = get("SELECT data FROM events WHERE task_id = ? AND type = 'news.brief_prepared' LIMIT 1", task.id);
         if (known && parse(known.data).digest !== news.digest) fail(409, 'NEWS_BRIEF_CHANGED', '同次任务已记录不同图文。');
         if (!known) pushEvent(ctx, 'news.brief_prepared', { stepId: step.id, digest: news.digest }, task, task.mandate_id, at);
+      }
+      const edition = input.output?.publicationEdition ?? news;
+      if (input.output?.publicationEdition && (!isNewsBrief(edition) || !isNewsBrief(news) ||
+          edition.originalDigest !== news.digest || (websiteEditionFor(news)?.digest !== edition.digest &&
+          readNewsOrder?.(task.mandate_id,task.id)?.briefHash !== hash(edition)))) {
+        fail(409,'NEWS_SITE_EDITION_MISMATCH','公开版须保留私稿来源和可复核的命名修订。');
+      }
+      const publication = input.output?.newsPublication;
+      if (publication !== undefined) {
+        const mandate = mandateRow(task.mandate_id,ctx);
+        const binding = parse(mandate.config).trustScope.newsSite;
+        const original = readNewsPublication?.(mandate.id,task.id);
+        if (step.kind !== 'discover' || state !== 'succeeded' || !isNewsBrief(news) || !original ||
+            !binding || binding.fingerprint !== publication.fingerprint || binding.origin !== publication.origin ||
+            publication.digest !== edition.digest || publication.briefHash !== hash(edition) || publication.state !== 'public_verified' ||
+            hash(original) !== hash(publication) || !parse(task.commitments).some(g => g.outcome === 'public' && (!g.channelId || g.channelId === 'official-site'))) {
+          fail(409,'NEWS_SITE_RECEIPT_MISMATCH','官网图文公开回执必须与原稿和真实读取记录一致。');
+        }
+        if (!get("SELECT seq FROM events WHERE task_id = ? AND type = 'news.site_verified' LIMIT 1",task.id)) {
+          pushEvent(ctx,'news.site_verified',publication,task,task.mandate_id,at);
+        }
       }
       pushEvent(ctx, 'worker.reported', { stepId: step.id, kind: step.kind, epoch: step.epoch, state, outputDigest: payload === null ? null : hash(parse(payload)) },
         task, task.mandate_id, at);
@@ -1160,7 +1221,7 @@ export function createBotCore({
 
   const effects = createEffectService({
     store, mode, catalog, now, rowStep, taskRow, mandateRow, assertOperational, assertNoPendingRevocation,
-    requireLiveTask, assertLease, ownerId, capable, lookupGrant, pushEvent, addStep, replay, readJournal, durable, projectTask, raiseException, geoPreflight,
+    requireLiveTask, assertLease, ownerId, readNewsOrder, capable, lookupGrant, pushEvent, addStep, replay, readJournal, durable, projectTask, raiseException, geoPreflight,
   });
 
   function recordBrowserHandoff(input, auth) {
@@ -1221,7 +1282,9 @@ export function createBotCore({
     const completedRounds = rounds.filter(row => !historical || stepsAtCutoff.get(row.id) === hash(parse(row.output)));
     const geo = geoPeriodReport(completedRounds.map(row => parse(row.output)), visible, periodStart, periodEnd, mode);
     const distinct = rows => new Set(rows.map(row=>json([row.target?.channelId ?? null,row.accountId ?? null,row.remoteId ?? null]))).size;
-    const publicCount = distinct(visible.filter(effect=>effect.visibility === 'public'));
+    const newsPublications = events.filter(e => e.type === 'news.site_verified' && e.at >= periodStart).map(e=>parse(e.data));
+    const publicCount = distinct(visible.filter(effect=>effect.visibility === 'public')) +
+      new Set(newsPublications.map(r => json([r.origin,r.releaseId]))).size;
     const restrictedCount = distinct(visible.filter(effect=>effect.visibility !== 'public'));
     const observations = all(`SELECT o.* FROM observations o JOIN tasks t ON t.id = o.task_id
       WHERE t.mandate_id = ? AND o.due_at >= ? ORDER BY o.due_at, o.id`, mandate.id, periodStart).map(observationView).flatMap(row => {
@@ -1251,7 +1314,7 @@ export function createBotCore({
         fixturePublicVerified: mode === 'fixture' ? publicCount : 0, fixtureRestrictedVerified: mode === 'fixture' ? restrictedCount : 0,
         unresolved: periodEffects.filter(effect => ['unknown', 'accepted', 'in_flight'].includes(effect.state)).length },
       effects: periodEffects,
-      observations, next, budget: effects.budgetView(mandate, periodEnd),
+      newsPublications, observations, next, budget: effects.budgetView(mandate, periodEnd),
     };
   }
 
@@ -1420,7 +1483,7 @@ export function createBotCore({
 
   const { restoreEffectEntry, effectView, budgetView, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
   return {
-    close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate,
+    close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate, configureNewsSite,
     ingestEvent, tick, runToday, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
     claim, heartbeat, checkpoint, report, recordException, listNotifications, ackNotification,
     restoreJournal, completeRecovery, ...effectApi,
