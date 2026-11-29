@@ -509,7 +509,10 @@ function quickTaskPanel() {
       return;
     }
     state.draft = objective.value;
-    if (!sameQuickTaskGoal(text, state.pending)) state.pending = { objective: text, requestId: crypto.randomUUID() };
+    if (!sameQuickTaskGoal(text, state.pending)) {
+      state.pending = { objective: text, requestId: crypto.randomUUID(),
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
+    }
     sending = true;
     notice("");
     remember();
@@ -950,8 +953,10 @@ function newsBriefPanel(steps) {
 
 const newsReasons = {
   NEWS_PUBLICATION_TARGET_REQUIRED: "这项委托还没有绑定可用的发布渠道和目标账号。现有图文可在此阅读和下载。",
-  NEWS_PUBLICATION_PLAN_UNAVAILABLE: "尚未取得可执行的发布方案。当前交付与平台回执可在本任务中核对。",
+  NEWS_PUBLICATION_READBACK_REQUIRED: "已指定发布目标，正在等待平台核实同一份图文的回执。",
   NEWS_SOURCE_MATERIAL_PENDING: "云端正在等待符合这项委托的近期资讯。",
+  BOT_NEWS_SOURCES_UNAVAILABLE: "本次资讯来源暂时不可用，请在此查看后续执行记录。",
+  NEWS_EDITORIAL_REVIEW_REQUIRED: "稿件与已核来源还需交叉核对。请查看原任务的审阅记录。",
 };
 
 function taskEvidence(task) {
