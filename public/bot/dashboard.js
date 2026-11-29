@@ -17,3 +17,21 @@ export function sameQuickTaskGoal(draft, pending) {
   return typeof pending?.objective === "string" && typeof pending.requestId === "string" && Boolean(pending.requestId) &&
     normalize(pending.objective) === normalize(draft);
 }
+
+export function readableNewsBrief(brief) {
+  const hasText = value => typeof value === "string" && Boolean(value.trim());
+  const populated = rows => Array.isArray(rows) && rows.length > 0;
+  if (brief?.schema !== "pengmanager.news-brief/v1" || !hasText(brief.title) || !hasText(brief.intro) ||
+      !hasText(brief.issuedAt) || !Number.isFinite(Date.parse(brief.issuedAt)) ||
+      !populated(brief.sources) || !populated(brief.sections) || !populated(brief.figure?.entries) ||
+      !hasText(brief.figure.caption) || !hasText(brief.figure.alt)) return false;
+  const sourceUrls = new Set();
+  for (const source of brief.sources) {
+    if (!hasText(source?.label) || !hasText(source.url)) return false;
+    const url = URL.parse(source.url);
+    if (url?.protocol !== "https:" || url.username || url.password) return false;
+    sourceUrls.add(source.url);
+  }
+  return brief.sections.every(section => hasText(section?.heading) && hasText(section.body) && sourceUrls.has(section.sourceUrl)) &&
+    brief.figure.entries.every(entry => hasText(entry?.label) && Number.isSafeInteger(entry.value) && entry.value >= 0);
+}

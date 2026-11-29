@@ -1,5 +1,5 @@
 import { parseMandateDraft, stopMandateSelection } from "./mandate-draft.js";
-import { isTaskInProgress, notificationTitle, sameQuickTaskGoal } from "./dashboard.js";
+import { isTaskInProgress, notificationTitle, sameQuickTaskGoal, readableNewsBrief } from "./dashboard.js";
 
 const apiRoot = "/api/bot/v1";
 const content = document.querySelector("#content");
@@ -896,15 +896,78 @@ function partialTaskEvidence(task) {
   return panel("未完成原因", node("p", { class: "description" }, messages[code] ?? errorMessages[code] ?? "本次执行已停止。", `（${code}）`));
 }
 
+function briefDate(instant) {
+  return new Intl.DateTimeFormat("zh-CN", { dateStyle: "long", timeZone: "Asia/Shanghai" }).format(new Date(instant));
+}
+
+function briefArticle(brief) {
+  const figure = brief.figure;
+  const maximum = figure.entries.reduce((max, entry) => Math.max(max, entry.value), 1);
+  const sourceIndices = new Map(brief.sources.map((source, index) => [source.url, index + 1]));
+  return node("article", { class: "news-brief" },
+    node("header", {}, node("time", { datetime: brief.issuedAt }, briefDate(brief.issuedAt)),
+      node("h3", {}, brief.title), node("p", { class: "brief-intro" }, brief.intro)),
+    node("figure", {}, node("figcaption", {}, figure.caption),
+      node("p", { class: "figure-description" }, figure.alt),
+      node("ul", {}, figure.entries.map(entry => node("li", {},
+        node("span", {}, entry.label), node("meter", { min: 0, max: maximum, value: entry.value, "aria-hidden": "true" }),
+        node("strong", {}, String(entry.value)))))),
+    brief.sections.map(section => node("section", {}, node("h4", {}, section.heading),
+      node("p", { class: "brief-text" }, section.body),
+      publicLink(section.sourceUrl, "查看来源 " + sourceIndices.get(section.sourceUrl)))),
+    node("footer", {}, node("h4", {}, "资料来源"),
+      node("ol", {}, brief.sources.map(source => node("li", {}, publicLink(source.url, source.label),
+        Number.isFinite(Date.parse(source.publishedAt)) && node("time", { datetime: source.publishedAt }, briefDate(source.publishedAt)))))));
+}
+
+function downloadBrief(article, brief) {
+  const doc = document.implementation.createHTMLDocument(brief.title);
+  doc.documentElement.lang = "zh-CN";
+  doc.head.prepend(node("meta", { charset: "utf-8" }),
+    node("meta", { name: "viewport", content: "width=device-width, initial-scale=1" }),
+    node("meta", { "http-equiv": "Content-Security-Policy", content: "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" }));
+  const base = "body{font:16px/1.65 system-ui,sans-serif;color:#22281e;max-width:48rem;margin:2rem auto;padding:0 1rem;overflow-wrap:anywhere}a{color:#31563a}";
+  const sheet = [...document.styleSheets].find(styleSheet => styleSheet.href === new URL("/bot/workbench.css", location.origin).href);
+  const articleCss = [...(sheet?.cssRules ?? [])].filter(rule => rule.selectorText?.startsWith(".news-brief")).map(rule => rule.cssText);
+  doc.head.append(node("style", {}, [base, ...articleCss].join("\n")));
+  doc.body.append(doc.importNode(article, true));
+  const url = URL.createObjectURL(new Blob(["<!doctype html>\n", doc.documentElement.outerHTML], { type: "text/html;charset=utf-8" }));
+  const filename = brief.title.replace(/[^\p{L}\p{N} ._-]+/gu, "-").slice(0, 72).trim() || "资讯图文";
+  const link = node("a", { href: url, download: filename + ".html" });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function newsBriefPanel(steps) {
+  const brief = steps.findLast(step => step.output?.newsBrief)?.output.newsBrief;
+  if (!brief) return null;
+  if (!readableNewsBrief(brief)) return panel("本期图文", empty("图文记录不完整", "请在完整账本中核对正文、图表和资料来源。"));
+  const article = briefArticle(brief);
+  return panel("本期图文", article, button("下载图文 HTML", () => downloadBrief(article, brief)));
+}
+
+const newsReasons = {
+  NEWS_PUBLICATION_TARGET_REQUIRED: "这项委托还没有绑定可用的发布渠道和目标账号。现有图文可在此阅读和下载。",
+  NEWS_PUBLICATION_PLAN_UNAVAILABLE: "尚未取得可执行的发布方案。当前交付与平台回执可在本任务中核对。",
+  NEWS_SOURCE_MATERIAL_PENDING: "云端正在等待符合这项委托的近期资讯。",
+};
+
 function taskEvidence(task) {
   const costs = list(model.dashboard?.costs).filter(item => item.taskId === task.id);
   const observations = list(task.observations);
-  const privateWork = [...list(task.steps)].reverse().find(row => row.output?.privateWork)?.output.privateWork;
-  const privateResult = privateWork?.kind === "draft" && task.state === "succeeded" && privateWork.state === "prepared" && privateWork.body ? panel("私有草稿", node("div", { class: "stack" },
+  const steps = list(task.steps);
+  const workStep = steps.findLast(step => step.output?.privateWork);
+  const privateWork = workStep?.output.privateWork;
+  const waiting = ["partial", "waiting_input", "needs_reconcile"].includes(task.state) &&
+    steps.findLast(step => newsReasons[step.output?.code]);
+  const privateResult = privateWork?.kind === "draft" && workStep.state === "succeeded" && privateWork.state === "prepared" && privateWork.body ? panel("私有草稿", node("div", { class: "stack" },
     node("h3", {}, privateWork.title), node("pre", { class: "detail-data", tabindex: 0 }, privateWork.body))) :
     privateWork?.kind === "research" ? panel("研究结果", feed(list(privateWork.claims), claim => item(
       claim.claimId, "已核事实", "", publicLink(claim.sourceUrl, "读取来源")), empty("暂无可用已核事实", "登记明确来源后再补充证据。"))) : null;
   return node("div", { class: "stack" },
+    newsBriefPanel(steps), waiting && node("p", { class: "message" }, newsReasons[waiting.output.code]),
     privateResult, partialTaskEvidence(task), taskHandoffs(task), costDetails(costs),
     observations.length > 0 && node("details", { class: "details" }, node("summary", {}, "复测回执与进度"),
       node("ul", { class: "list" }, observations.map(row => item(
@@ -912,12 +975,26 @@ function taskEvidence(task) {
         namedState(row.state))))));
 }
 
+function mandateExecutions(result) {
+  const tasks = new Map(list(model.dashboard?.tasks).map(task => [task.id, task]));
+  const rows = list(result.items).filter(row => typeof row.taskId === "string" && row.taskId);
+  return panel("执行记录", feed(rows, row => {
+    const task = tasks.get(row.taskId);
+    return item(task?.title || row.taskId, date(task?.createdAt), namedState(row.state),
+      button("打开本次执行", async () => {
+        location.hash = "tasks";
+        await openDetail("/tasks/" + encodeURIComponent(row.taskId), "任务详情", row.taskId);
+      }));
+  }, empty("还没有执行记录")));
+}
+
 function renderDetail(title) {
   const record = model.details.get(title);
   if (!record) return null;
   const result = panel(title, node("div", { class: "stack" },
     node("p", { class: "description" }, record.id),
-    title === "任务详情" && taskEvidence(record.value), dataDetail("展开完整账本", record.value)),
+    title === "任务详情" && taskEvidence(record.value),
+    title === "委托结果" && mandateExecutions(record.value), dataDetail("展开完整账本", record.value)),
   button("关闭", () => {
     model.details.delete(title);
     render();
