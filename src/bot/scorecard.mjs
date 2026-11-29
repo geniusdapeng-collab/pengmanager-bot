@@ -1,3 +1,5 @@
+import { NEWS_BRIEF_GOAL } from './quick-task.mjs';
+
 // Evaluate each frozen promise at its own deadline, including work accepted in previous weeks.
 export function deliveryScorecard({ tasks, events, effects, observations, start, end, mode, ownerId }) {
   const perTask = new Map(), byEffect = new Map(effects.map(row => [row.operation_key, row]));
@@ -39,6 +41,7 @@ export function deliveryScorecard({ tasks, events, effects, observations, start,
       if (event.type === 'decision.recorded' || event.type === 'worker.reported' && v.state === 'succeeded' && v.outputDigest) {
         if (!delivered.has('result:')) delivered.set('result:', event);
       }
+      if (event.type === 'news.brief_prepared') delivered.set(NEWS_BRIEF_GOAL, event);
       if (event.type === 'effect.verified') {
         const effect = byEffect.get(v.operationKey);
         if (!effect?.settlement) continue;
@@ -62,7 +65,7 @@ export function deliveryScorecard({ tasks, events, effects, observations, start,
       if (!delivered.has('prepared:')) delivered.set('prepared:', event);
     }
     for (const goal of commitments) {
-      const receipt = delivered.get(goal.outcome + ':' + (goal.channelId ?? '') + (goal.day ? ':' + goal.day : ''));
+      const receipt = delivered.get(goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result' ? NEWS_BRIEF_GOAL : goal.outcome + ':' + (goal.channelId ?? '') + (goal.day ? ':' + goal.day : ''));
       const intervention = touches.filter(t => (!receipt || t.at < receipt.at || t.at === receipt.at && t.seq <= receipt.seq) && (!t.value.channelId || !goal.channelId || t.value.channelId === goal.channelId));
       items.push({ taskId:task.id, goalId:goal.id, channelId:goal.channelId, outcome:goal.outcome, dueAt:task.deadline_at,
         evidenceEventId:receipt?.seq ?? null, achievedAt:receipt?.at ?? null, ownerTouchIds:intervention.map(t=>t.seq),

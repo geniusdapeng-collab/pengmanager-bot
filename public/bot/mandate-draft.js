@@ -39,16 +39,10 @@ function dateInput(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-export function parseMandateDraft(raw, now = new Date()) {
-  if (typeof raw !== "string") throw new Error("请填写经营目标。");
-  const original = raw.trim().replace(/\s+/gu, " ");
-  const objective = original.normalize("NFKC");
-  if (!objective || objective.length > 1600) throw new Error("请填写 1 至 1600 字的经营目标。");
-  if (explicitStop.test(original)) throw new Error("停发请使用旁边的撤销入口，并选中一条有效委托。");
-  const notes = [];
+export function parseCadence(objective, notes) {
   const cadence = [];
-  if (/(?:每天|每日)/u.test(objective)) cadence.push(DAY);
-  if (/(?:每周|每星期)/u.test(objective)) cadence.push(7 * DAY);
+  if (/(?:每天|每日|天天)|\b(?:daily|every day|each day)\b/iu.test(objective)) cadence.push(DAY);
+  if (/(?:每周|每(?:个)?星期|每礼拜)|\b(?:weekly|every week)\b/iu.test(objective)) cadence.push(7 * DAY);
   if (/(?:按事件|事件触发|按需触发)/u.test(objective)) cadence.push(null);
   if (/(?:工作日|每月|每季度|(?:每天|每日)\s*(?:上午|中午|下午|晚上|早上|[\d一二两三四五六七八九十]{1,3}\s*点)|每周\s*[一二三四五六日天](?!\s*次)|(?:每天|每日|每周)\s*(?:最多|不超过|上限))/u.test(objective)) cadence.push(undefined);
   for (const match of objective.matchAll(new RegExp(String.raw`(?:每天|每日|每周|每星期)\s*${AMOUNT}\s*次`, "gu"))) {
@@ -58,6 +52,16 @@ export function parseMandateDraft(raw, now = new Date()) {
     cadence.push(interval(match[1], match[2]));
   }
   if (new RegExp(`(?:不要|不用|并非|不按)[^。;；，,]{0,5}(?:每天|每日|每周|每星期|事件触发|${countedCadence})`, "u").test(objective)) cadence.push(undefined);
+  return picked(cadence, "启动频次", notes);
+}
+
+export function parseMandateDraft(raw, now = new Date()) {
+  if (typeof raw !== "string") throw new Error("请填写经营目标。");
+  const original = raw.trim().replace(/\s+/gu, " ");
+  const objective = original.normalize("NFKC");
+  if (!objective || objective.length > 1600) throw new Error("请填写 1 至 1600 字的经营目标。");
+  if (explicitStop.test(original)) throw new Error("停发请使用旁边的撤销入口，并选中一条有效委托。");
+  const notes = [];
   const delivery = [...objective.matchAll(new RegExp(String.raw`(?:(?:接单后|交付时限\s*(?:为|是|:)?|交付期限\s*(?:为|是|:)?)\s*${AMOUNT}\s*${UNIT}(?:内|前)?|${AMOUNT}\s*${UNIT}(?:之?内|之?前)\s*(?:交|提交|给我|给出|完成))`, "gu"))]
     .map(match => interval(match[1] ?? match[3], match[2] ?? match[4]));
   if (/(?:接单后半[天日]|半[天日]内\s*(?:交|提交|给我|给出|完成))/u.test(objective)) delivery.push(12 * HOUR);
@@ -81,7 +85,7 @@ export function parseMandateDraft(raw, now = new Date()) {
   const mentionsBudget = /(?:预算|上限|经费|额度|\d\s*(?:元|块钱)|[¥￥$]\s*\d)/u.test(objective);
   if (requestedExternal) notes.push("外发与代办范围由本人另行选择并签发。");
   if (mentionsBudget) notes.push("预算金额请在委托表中填写。");
-  const intervalMs = picked(cadence, "启动频次", notes);
+  const intervalMs = parseCadence(objective, notes);
   const resultWindowMs = picked(delivery, "交付时限", notes);
   const workMode = picked(preference, "工作范围", notes);
   const ambiguous = notes.some(note => note.endsWith("请手动选择。"));
