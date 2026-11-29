@@ -8,6 +8,7 @@ import { createBotOperations, createDevConnector, loadOperationsCatalog } from "
 import { createBotBrowserService } from "./browser-service.mjs";
 import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability, inspectNative, readTaskIllustrations } from "./admin.mjs";
 import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
+import { createNewsModelBalance, isOfficialNewsModelEndpoint } from "./news-model-balance.mjs";
 import { createNewsSubmission } from "./news-submission.mjs";
 import { createNewsFactReader, deliveredNewsUrls } from "./news-sources.mjs";
 import { createSources } from "./sources.mjs";
@@ -87,7 +88,9 @@ export async function createBotHost({ env = process.env, settings = loadSettings
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
       resolveClaims: ids => operations.native.resolveClaims(ids),
       usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });
-    const operations = createBotOperations({ readNewsFacts, newsSite, nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
+    const newsModelBalance = real && apiKey && isOfficialNewsModelEndpoint(modelEndpoint)
+      ? createNewsModelBalance({ endpoint: modelEndpoint, apiKey }) : undefined;
+    const operations = createBotOperations({ readNewsFacts, newsModelBalance, newsSite, nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
       illustrationInbox: privateDirectory(join(dataDir, "illustrations")), modelReady: Boolean(apiKey && meter.ready),
       geoDeploymentProfile: settings.geoProfile, geoConfigured: Boolean(apiKey && meter.ready), registerCandidate: registrationFromFeeds({ sources, app, approval }), perRequestMetering: true });
     checkGeo = ({ provider, queryIds, currency }) => {

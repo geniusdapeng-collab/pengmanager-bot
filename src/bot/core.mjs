@@ -966,7 +966,8 @@ export function createBotCore({
       let due = step.due_at;
       if (status === 'retry') {
         const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_RECEIPT_PENDING','NEWS_SITE_READBACK_PENDING','NEWS_SOURCE_MATERIAL_PENDING', 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
-          'SIGNED_ILLUSTRATIONS_REQUIRED', 'CONTENT_JOB_BUSY', 'AI_APPROVAL_PROVIDER_RATE_LIMIT'].includes(input.output?.code);
+          'NEWS_MODEL_BALANCE_INSUFFICIENT', 'NEWS_MODEL_BALANCE_UNAVAILABLE', 'SIGNED_ILLUSTRATIONS_REQUIRED',
+          'CONTENT_JOB_BUSY', 'AI_APPROVAL_PROVIDER_RATE_LIMIT'].includes(input.output?.code);
         state = step.epoch >= 5 && !awaitsOriginal ? 'failed' : 'queued';
         due = input.retryAt === undefined ? at + 10_000 : instant(input.retryAt, 'retryAt');
         if (due < at) fail(422, 'INVALID_RETRY_TIME', 'Retry time cannot be in the past.');

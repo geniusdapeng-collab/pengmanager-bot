@@ -101,7 +101,7 @@ export function createOpportunityInbox(directory) {
 export function createBotOperations({
   nativeApp, mode = 'real', catalog, dev = null, native, geo,
   clock = Date.now, modelReady = false, geoConfigured = false, geoDeploymentProfile,
-  newsSite, sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, perRequestMetering = false,
+  newsSite, sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, newsModelBalance, perRequestMetering = false,
 } = {}) {
   modeOf(mode);
   const resolvedNative = native ?? createNativeBotAdapter({
@@ -117,6 +117,7 @@ export function createBotOperations({
     mode, clock, newsSite, catalog: catalog ?? loadOperationsCatalog(), native: resolvedNative, dev, geo: observation,
     modelReady: modelReady || mode === 'fixture', readOpportunity, costPolicy, perRequestMetering,
     semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate, readNewsFacts,
+    newsModelBalance: mode === 'real' ? newsModelBalance : undefined,
     readApproval: nativeApp?.contentDirector?.aiApproval?.readExisting?.bind(nativeApp.contentDirector.aiApproval),
     pollApproval: nativeApp?.contentDirector?.aiApproval?.pollExisting?.bind(nativeApp.contentDirector.aiApproval),
   });
@@ -236,17 +237,30 @@ async function restoreNewsFacts(native, brief) {
   });
 }
 
+async function dispatchNewsModel(operations, work) {
+  await operations.newsModelBalance?.requireAvailable();
+  try {
+    return await work();
+  } catch (error) {
+    if (['MODEL_HTTP_402', 'AI_APPROVAL_PROVIDER_BALANCE'].includes(error.code)) operations.newsModelBalance?.recordInsufficient();
+    throw error;
+  }
+}
+
 async function copyEditNewsBrief(core, operations, step, auth, mandate, brief, facts) {
   const native = operations.native;
   if (operations.mode === 'fixture' && !native.reviewNewsNotes) return websiteEditionFor(brief);
   if (!operations.modelReady || !native.reviewNewsNotes || !native.readNewsCopyReviewSources) {
     fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured copy editor must review the news before delivery.');
   }
-  const restored = facts ?? await restoreNewsFacts(native, brief);
-  const sources = await native.readNewsCopyReviewSources({ brief, facts:restored });
-  const requestIdentity = hashObject([brief.digest, sources.map(fact => fact.releaseBodyHash)]);
-  const review = await paidAction(core, operations, step, auth, 'news_copy_review',
-    () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources }), { requestIdentity });
+  const { sources, review } = await dispatchNewsModel(operations, async () => {
+    const restored = facts ?? await restoreNewsFacts(native, brief);
+    const sources = await native.readNewsCopyReviewSources({ brief, facts:restored });
+    const requestIdentity = hashObject([brief.digest, sources.map(fact => fact.releaseBodyHash)]);
+    const review = await paidAction(core, operations, step, auth, 'news_copy_review',
+      () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources }), { requestIdentity });
+    return { sources, review };
+  });
   // Early briefs predate stored claimText. Keep every source, quote and chart value frozen.
   const originalFacts = sources.map((fact, i) => ({ ...fact, text:brief.sources[i].claimText }));
   const edition = buildNewsBrief({ facts:originalFacts, now:Date.parse(brief.issuedAt), copy:review?.value });
@@ -266,7 +280,8 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     let draft = step.output?.newsDraft;
     let facts;
     if (!isNewsBrief(draft)) {
-      const runReview = chargeReview(core, operations, step, auth);
+      const reviewFact = chargeReview(core, operations, step, auth);
+      const runReview = (input, run) => dispatchNewsModel(operations, () => reviewFact(input, run));
       facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
       if (!facts.length) return hold(core, step, auth, operations, { state: 'retry', code: 'NEWS_SOURCE_MATERIAL_PENDING' });
       if (!operations.modelReady || !operations.native.composeNewsNotes) {
@@ -275,8 +290,8 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       const objective = mandate.objective;
       const now = operations.clock();
       const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
-      const copy = await paidAction(core, operations, step, auth, 'news_brief_edit',
-        () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity });
+      const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
+        () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity }));
       draft = buildNewsBrief({ objective, facts, now, copy:copy?.value });
       if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
       step.output = { newsDraft:draft };
@@ -728,7 +743,8 @@ export async function runBotStep(core, operations, step, auth) {
     }
   } catch (error) {
     const code = stateCode(error, 'BOT_NATIVE_OPERATION_FAILED');
-    if (PENDING_REVIEW.has(code) || ['BOT_NEWS_SOURCES_UNAVAILABLE','NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE'].includes(code)) return hold(core, step, auth, operations, {
+    if (PENDING_REVIEW.has(code) || ['BOT_NEWS_SOURCES_UNAVAILABLE','NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE',
+      'NEWS_MODEL_BALANCE_INSUFFICIENT','NEWS_MODEL_BALANCE_UNAVAILABLE'].includes(code)) return hold(core, step, auth, operations, {
       state: 'retry', code, ...(error.botPendingCostId ? { pendingCostId: error.botPendingCostId } : {}),
     });
     if (['STALE_LEASE', 'OPERATIONS_LEASE_SCOPE_DENIED'].includes(code)) throw error;
