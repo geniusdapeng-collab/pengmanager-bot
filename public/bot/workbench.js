@@ -321,7 +321,12 @@ function costDetails(costs) {
   if (!costs.length) return null;
   return node("details", { class: "details" }, node("summary", {}, "查看费用账本"), node("ul", { class: "list" }, costs.slice(0, 20).map((row) => {
     const currency = label(row.currency);
-    const amount = Number.isFinite(row.actual) ? `${row.actual / 100} ${currency}` : "实际金额待核实";
+    const actual = row.actualMinor ?? row.actual;
+    let amount = row.state === "released" ? "预留已解除" : "实际金额待核实";
+    if (Number.isSafeInteger(actual)) amount = `已结算 ${(actual / 100).toFixed(2)} ${currency}`;
+    else if (["reserved", "dispatched", "unknown"].includes(row.state) && Number.isSafeInteger(row.reservedMinor)) {
+      amount = `预留 ${(row.reservedMinor / 100).toFixed(2)} ${currency}，实际金额待核实`;
+    }
     return item(label(row.title ?? row.taskId) || "费用记录", amount, namedState(row.state));
   })));
 }
@@ -952,6 +957,9 @@ function newsBriefPanel(steps) {
 }
 
 const newsReasons = {
+  NEWS_MODEL_BALANCE_INSUFFICIENT: "模型服务商账户余额不足。请给当前模型账户充值。云端会复查余额，并在委托有效期内继续。",
+  NEWS_MODEL_BALANCE_UNAVAILABLE: "暂时查不到模型账户余额。云端会重新查询，当前步骤尚未开始新的付费调用。",
+  MODEL_HTTP_402: "模型服务商因余额不足拒绝了请求。请在「查看费用账本」中核对已结算和预留金额。原请求仍有待对账费用时，需要先取得它的费用凭证。",
   NEWS_PUBLICATION_TARGET_REQUIRED: "这项委托还没有绑定可用的发布渠道和目标账号。现有图文可在此阅读和下载。",
   NEWS_PUBLICATION_READBACK_REQUIRED: "已指定发布目标，正在等待平台核实同一份图文的回执。",
   NEWS_SOURCE_MATERIAL_PENDING: "云端正在等待符合这项委托的近期资讯。",
@@ -965,8 +973,8 @@ function taskEvidence(task) {
   const steps = list(task.steps);
   const workStep = steps.findLast(step => step.output?.privateWork);
   const privateWork = workStep?.output.privateWork;
-  const waiting = ["partial", "waiting_input", "needs_reconcile"].includes(task.state) &&
-    steps.findLast(step => newsReasons[step.output?.code]);
+  const waiting = ["queued", "running", "partial", "waiting_input", "needs_reconcile"].includes(task.state) &&
+    steps.findLast(step => ["queued", "waiting_input", "needs_reconcile", "failed"].includes(step.state) && newsReasons[step.output?.code]);
   const privateResult = privateWork?.kind === "draft" && workStep.state === "succeeded" && privateWork.state === "prepared" && privateWork.body ? panel("私有草稿", node("div", { class: "stack" },
     node("h3", {}, privateWork.title), node("pre", { class: "detail-data", tabindex: 0 }, privateWork.body))) :
     privateWork?.kind === "research" ? panel("研究结果", feed(list(privateWork.claims), claim => item(
