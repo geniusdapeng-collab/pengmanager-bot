@@ -223,33 +223,87 @@ function hold(core, step, auth, operations, result, required = true) {
   });
 }
 
+async function restoreNewsFacts(native, brief) {
+  const approved = await native.resolveClaims(brief.sources.map(source => source.claimId));
+  return brief.sources.map(source => {
+    const fact = approved.find(row => row.claimId === source.claimId);
+    const identity = fact && identifySourceCandidate({ ...fact, sourceExcerpt:fact.reviewedSource?.excerpt });
+    if (!identity || identity.id !== source.claimId || identity.sourceDigest !== source.sourceDigest) {
+      fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'The signed source for this edition could not be restored.');
+    }
+    const [project, version] = source.label.split(' · ');
+    return { ...fact, project, version, publishedAt:source.publishedAt, sourceDigest:identity.sourceDigest };
+  });
+}
+
+async function copyEditNewsBrief(core, operations, step, auth, mandate, brief, facts) {
+  const native = operations.native;
+  if (operations.mode === 'fixture' && !native.reviewNewsNotes) return websiteEditionFor(brief);
+  if (!operations.modelReady || !native.reviewNewsNotes || !native.readNewsCopyReviewSources) {
+    fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured copy editor must review the news before delivery.');
+  }
+  const restored = facts ?? await restoreNewsFacts(native, brief);
+  const sources = await native.readNewsCopyReviewSources({ brief, facts:restored });
+  const requestIdentity = hashObject([brief.digest, sources.map(fact => fact.releaseBodyHash)]);
+  const review = await paidAction(core, operations, step, auth, 'news_copy_review',
+    () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources }), { requestIdentity });
+  // Early briefs predate stored claimText. Keep every source, quote and chart value frozen.
+  const originalFacts = sources.map((fact, i) => ({ ...fact, text:brief.sources[i].claimText }));
+  const edition = buildNewsBrief({ facts:originalFacts, now:Date.parse(brief.issuedAt), copy:review?.value });
+  if (!edition || hashObject(edition.sources) !== hashObject(brief.sources) ||
+      hashObject(edition.sections.map(section => section.evidence)) !== hashObject(brief.sections.map(section => section.evidence)) ||
+      hashObject(edition.figure) !== hashObject(websiteEditionFor(brief).figure)) {
+    fail(422, 'NEWS_EDITORIAL_REVIEW_REQUIRED', 'The copy edit must preserve the original supporting evidence.');
+  }
+  return edition;
+}
+
 async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
   let newsBrief = step.output?.newsBrief;
+  let reviewedEdition = step.output?.reviewedNewsEdition;
+  const signed = operations.newsSite?.readOrder(mandate.id, task.id);
   if (!isNewsBrief(newsBrief)) {
-    const runReview = chargeReview(core, operations, step, auth);
-    const facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
-    if (!facts.length) return hold(core, step, auth, operations, { state: 'retry', code: 'NEWS_SOURCE_MATERIAL_PENDING' });
-    if (!operations.modelReady || !operations.native.composeNewsNotes) {
-      return hold(core, step, auth, operations, { code: 'BOT_MODEL_UNCONFIGURED' });
+    let draft = step.output?.newsDraft;
+    let facts;
+    if (!isNewsBrief(draft)) {
+      const runReview = chargeReview(core, operations, step, auth);
+      facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
+      if (!facts.length) return hold(core, step, auth, operations, { state: 'retry', code: 'NEWS_SOURCE_MATERIAL_PENDING' });
+      if (!operations.modelReady || !operations.native.composeNewsNotes) {
+        return hold(core, step, auth, operations, { code: 'BOT_MODEL_UNCONFIGURED' });
+      }
+      const objective = mandate.objective;
+      const now = operations.clock();
+      const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
+      const copy = await paidAction(core, operations, step, auth, 'news_brief_edit',
+        () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity });
+      draft = buildNewsBrief({ objective, facts, now, copy:copy?.value });
+      if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
+      step.output = { newsDraft:draft };
+      await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
     }
-    const objective = mandate.objective;
-    const now = operations.clock();
-    const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
-    const draft = await paidAction(core, operations, step, auth, 'news_brief_edit',
-      () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity });
-    newsBrief = buildNewsBrief({ objective, facts, now, copy: draft?.value });
-    if (!isNewsBrief(newsBrief)) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
-    await core.checkpoint({ id: step.id, epoch: step.epoch, output: { newsBrief } }, auth);
-    step.output = { newsBrief };
+    newsBrief = await copyEditNewsBrief(core, operations, step, auth, mandate, draft, facts);
+    step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest };
+    await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
   if (task.requiredOutcomes.some(goal => goal.outcome === 'public')) {
     const signedSite = mandate.trustScope.newsSite;
     if (signedSite && operations.newsSite) {
       // Once a signature exists the site will only accept its original bytes.
-      const signed = operations.newsSite.readOrder(mandate.id,task.id);
-      const edition = signed ? signed.brief : websiteEditionFor(newsBrief);
-      if (!edition) return hold(core,step,auth,operations,{newsBrief, code:'NEWS_EDITORIAL_REVIEW_REQUIRED'});
-      const output = { newsBrief, ...(edition.digest !== newsBrief.digest ? {publicationEdition:edition} : {}) };
+      if (!signed && step.output?.reviewedNewsDigest !== newsBrief.digest &&
+          !(isNewsBrief(reviewedEdition) && reviewedEdition.originalDigest === newsBrief.digest)) {
+        const revised = await copyEditNewsBrief(core, operations, step, auth, mandate, newsBrief);
+        if (revised.digest !== newsBrief.digest) {
+          const { digest, ...content } = revised;
+          const linked = { ...content, originalDigest:newsBrief.digest };
+          reviewedEdition = { ...linked, digest:hashObject(linked) };
+        }
+        step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}) };
+        await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+      }
+      const edition = signed?.brief ?? reviewedEdition ?? newsBrief;
+      const output = { newsBrief, ...(step.output?.reviewedNewsDigest ? { reviewedNewsDigest:step.output.reviewedNewsDigest } : {}),
+        ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}) };
       const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
         reserve:async (orderHash,limitMinor) => {
           const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,
@@ -268,6 +322,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         }
         await core.checkpoint({id:step.id,epoch:step.epoch,output},auth);
       } });
+      if (edition.digest !== newsBrief.digest && operations.newsSite.readOrder(mandate.id,task.id)) output.publicationEdition = edition;
       if (decision.state === 'public_verified') {
         return report(core,step,auth,'succeeded',{ ...output,newsPublication:decision,dataMode:operations.mode });
       }
@@ -277,7 +332,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     return hold(core, step, auth, operations, { newsBrief,
       code: hasTarget ? 'NEWS_PUBLICATION_READBACK_REQUIRED' : 'NEWS_PUBLICATION_TARGET_REQUIRED' });
   }
-  return report(core, step, auth, 'succeeded', { newsBrief, dataMode: operations.mode });
+  return report(core, step, auth, 'succeeded', { ...step.output, newsBrief, dataMode: operations.mode });
 }
 
 async function discovery(core, operations, step, auth, task, mandate) {
@@ -670,7 +725,7 @@ export async function runBotStep(core, operations, step, auth) {
     }
   } catch (error) {
     const code = stateCode(error, 'BOT_NATIVE_OPERATION_FAILED');
-    if (PENDING_REVIEW.has(code) || code === 'BOT_NEWS_SOURCES_UNAVAILABLE') return hold(core, step, auth, operations, {
+    if (PENDING_REVIEW.has(code) || ['BOT_NEWS_SOURCES_UNAVAILABLE','NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE'].includes(code)) return hold(core, step, auth, operations, {
       state: 'retry', code, ...(error.botPendingCostId ? { pendingCostId: error.botPendingCostId } : {}),
     });
     if (['STALE_LEASE', 'OPERATIONS_LEASE_SCOPE_DENIED'].includes(code)) throw error;

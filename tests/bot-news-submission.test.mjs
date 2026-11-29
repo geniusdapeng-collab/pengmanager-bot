@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { buildNewsBrief, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { identifySourceCandidate } from '../src/bot/sources.mjs';
 import { createBotCore } from '../src/bot/core.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
@@ -192,4 +193,39 @@ test('a legacy private brief links its separate public edition, while an already
     } else assert.equal(output.publicationEdition,undefined);
     assert.equal(calls,0);
   }
+});
+
+test('a private issue uses the reviewed copy and resumes an unavailable source without composing twice', async t => {
+  let now = issueTime, compositions = 0, reviews = 0, reads = 0;
+  const core = createBotCore({ clock:() => now });
+  t.after(core.close);
+  const { taskId } = core.createQuickTask({ objective:'每天写一篇 AI BOT 最新资讯，配图，仅供内部使用。', requestId:'reviewed-private' }, owner);
+  const candidate = { ...fact, text:excerpt, sourceExcerpt:excerpt };
+  const identity = identifySourceCandidate(candidate);
+  const source = { ...candidate, claimId:identity.id, sourceDigest:identity.sourceDigest,
+    reviewedSource:{ ...fact.reviewedSource, claimId:identity.id } };
+  const draft = { ...copy, sections:copy.sections.map(section => ({ ...section, claimId:identity.id })) };
+  const title = '断线之后，任务可从已保存的位置继续';
+  const operations = createBotOperations({ clock:() => now, mode:'fixture', readNewsFacts:async () => [source],
+    native:{ mode:'fixture', resolveClaims:async () => [source], composeNewsNotes:async () => { compositions++; return { value:draft }; },
+      readNewsCopyReviewSources:async ({ facts }) => {
+        if (++reads === 1) throw Object.assign(new Error('temporary source outage'), { code:'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE' });
+        return facts.map(row => ({ ...row, releaseBodyHash:hashText(excerpt) }));
+      },
+      reviewNewsNotes:async () => { reviews++; return { value:{ ...draft, title } }; } } });
+  const run = async () => {
+    await runBotStep(core, operations, core.claim({ taskId }, worker), worker);
+    return core.getTask(taskId, owner);
+  };
+  const pending = await run();
+  assert.equal(pending.steps[0].output.code, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE');
+  assert.ok(pending.steps[0].output.newsDraft);
+  assert.equal(pending.steps[0].output.newsBrief, undefined);
+  now = pending.steps[0].dueAt;
+  const completed = await run();
+  assert.equal(completed.state, 'succeeded');
+  assert.equal(completed.steps[0].output.newsBrief.title, title);
+  assert.equal(compositions, 1);
+  assert.equal(reviews, 1);
+  assert.equal(reads, 2);
 });
