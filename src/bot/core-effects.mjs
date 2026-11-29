@@ -649,7 +649,7 @@ export function createEffectService({
       order.digest === (output.publicationEdition ?? output.newsBrief)?.digest;
   }
 
-  function reserveCost(input, auth, admitProvider) {
+  function reserveCost(input, auth, admitProvider, canRetryModelCost) {
     const ctx = identity(auth, WORK);
     object(input, 'cost reservation');
     return transaction(() => {
@@ -661,20 +661,29 @@ export function createEffectService({
       const currentGrant = siteCost ? authorizedSiteOrder(step,task,mandate,input.requestHash,input.reservedMinor) : contentCostAuthorized(step,task,mandate);
       if (!currentGrant) fail(409, 'COST_AUTHORIZATION_STALE', 'The task was accepted under another mandate revision.');
       const requestKey = key(input.requestKey ?? input.idempotencyKey);
-      const id = `cost-${hash([ctx.scope, task.id, step.id, requestKey]).slice(0, 42)}`;
+      let id = `cost-${hash([ctx.scope, task.id, step.id, requestKey]).slice(0, 42)}`;
       const amount = integer(input.reservedMinor, 'reservedMinor', 1, 1_000_000_000);
       const budget = budgetView(mandate, at);
       if (budget.currency !== input.currency) fail(422, 'BUDGET_CURRENCY_MISMATCH', 'The reservation must use the authorized currency.');
       const requestHash = hash([amount, input.currency, input.provider ?? null, requestKey, input.requestHash ?? null]);
-      const existing = get('SELECT * FROM costs WHERE id = ?', id);
-      if (existing && parse(existing.data).requestHash !== requestHash) fail(409, 'COST_IDEMPOTENCY_CONFLICT', 'The cost request key already identifies different work.');
+      let previousCostId;
+      let existing = get('SELECT * FROM costs WHERE id = ?', id);
+      // Every lease and process follows the same immutable chain under the write lock.
+      // The first ID stays compatible with costs created before linked attempts existed.
+      while (existing) {
+        if (parse(existing.data).requestHash !== requestHash) fail(409, 'COST_IDEMPOTENCY_CONFLICT', 'The cost request key already identifies different work.');
+        if (existing.state !== 'released' || !canRetryModelCost?.(costView(existing))) break;
+        previousCostId = id;
+        id = `cost-${hash(['model-after-nonexecution', previousCostId]).slice(0, 42)}`;
+        existing = get('SELECT * FROM costs WHERE id = ?', id);
+      }
       let providerTokenHold;
       if (admitProvider && (!existing || existing.state === 'reserved' || existing.state === 'released' && !parse(existing.data).dispatchedAt)) {
         const rowsForTasks = ids => {
           ids.forEach(taskId => taskRow(taskId, ctx));
           return all(`SELECT * FROM costs WHERE scope = ? AND task_id IN (${ids.map(() => '?').join(',')})`, ctx.scope, ...ids).map(costView);
         };
-        providerTokenHold = admitProvider({ id, taskId: task.id, rowsForTasks });
+        providerTokenHold = admitProvider({ id, taskId: task.id, rowsForTasks, previousCostId });
         if (existing?.state === 'reserved' && providerTokenHold) {
           run('UPDATE costs SET data = ? WHERE id = ?', json({ ...parse(existing.data), providerTokenHold }), id);
         }
@@ -686,13 +695,14 @@ export function createEffectService({
       const provider = string(input.provider, 'provider', 160, true);
       const nativeOrderRef = ['native_signed_order','signed_editorial_submission'].includes(provider) ? sha(input.requestHash, 'native signed order evidence hash') : null;
       const data = { requestKey, requestHash, provider, nativeOrderRef, geoCommitmentId, epoch: step.epoch,
-        ...(providerTokenHold ? { providerTokenHold } : {}),
+        ...(previousCostId ? { previousCostId } : {}), ...(providerTokenHold ? { providerTokenHold } : {}),
         reservedBy: ctx.actorId, reservedRole: ctx.role, reservedAt: at };
       run(`INSERT INTO costs(id, scope, mandate_id, task_id, step_id, state, reserved, actual, currency, window_start, data)
         VALUES (?, ?, ?, ?, ?, 'reserved', ?, NULL, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET state = 'reserved', window_start = excluded.window_start, data = excluded.data`,
       id, ctx.scope, mandate.id, task.id, step.id, amount, input.currency, budget.windowStart, json(data));
-      pushEvent(ctx, 'cost.reserved', { costId: id, stepId: step.id, epoch: step.epoch, reservedMinor: amount, currency: input.currency }, task);
+      pushEvent(ctx, 'cost.reserved', { costId: id, stepId: step.id, epoch: step.epoch, reservedMinor: amount, currency: input.currency,
+        ...(previousCostId ? { previousCostId } : {}) }, task);
       return costView(get('SELECT * FROM costs WHERE id = ?', id));
     });
   }
@@ -743,7 +753,7 @@ export function createEffectService({
     });
   }
 
-  function settleCost(input, auth) {
+  function settleCost(input, auth, modelRefusal) {
     const ctx = identity(auth, WORK);
     object(input, 'cost settlement');
     return transaction(() => {
@@ -775,7 +785,10 @@ export function createEffectService({
       }
       const nextState = state === 'not_dispatched' ? 'released' : state;
       const settledAt = ['settled', 'released'].includes(nextState) ? data.settledAt ?? now() : null;
-      const payload = json({ ...data, providerRef, evidenceRef, settledAt });
+      // Transport diagnostics help locate a provider bill. Only the separate settlement evidence can resolve the hold.
+      const refusal = modelRefusal && state === 'unknown' && !data.modelRefusal
+        ? { modelRefusal: { ...modelRefusal, costId: row.id, recordedAt: now() } } : {};
+      const payload = json({ ...data, ...refusal, providerRef, evidenceRef, settledAt });
       if (nextState === row.state && actual === row.actual && payload === row.data) return costView(row);
       if (row.state === 'settled' || row.state === 'released') fail(409, 'COST_ALREADY_RESOLVED', 'A terminal cost cannot be overwritten.');
       if (mode === 'real' && row.state !== 'reserved') {

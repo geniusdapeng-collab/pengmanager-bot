@@ -4,9 +4,19 @@ import { digest, privateDirectory, putRecord, readRecord } from "./files.mjs";
 import { BotError, fail, hash } from "./core-store.mjs";
 import { ModelAdmissionError, ModelQuotaReceiptError } from "../model-routing/errors.mjs";
 import { TEXT_PRIMARY_MODEL } from "../model-routing/registry.mjs";
-import { admitProviderQuota, quotaReservation, sceneOutputCap, taskProviderQuota } from "./provider-quota.mjs";
+import { admitProviderQuota, isReconciledModelRejection, quotaReservation, sceneOutputCap, taskProviderQuota } from "./provider-quota.mjs";
 
 const MAX_PROVIDER_BYTES = 3_000_000;
+const TRACE_ID = /^(?:[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[0-9A-HJKMNP-TV-Z]{26}|(?:req(?:uest)?|trace)[_-][a-z0-9_-]{1,80})$/iu;
+
+function balanceRefusal(response, requestHeaders) {
+  const credential = new Headers(requestHeaders).get("authorization")?.replace(/^Bearer\s+/iu, "");
+  for (const name of ["x-ds-trace-id", "x-request-id"]) {
+    const value = response.headers.get(name);
+    if (value && TRACE_ID.test(value) && value !== credential) return { httpStatus: 402, traceHeader: name, traceId: value };
+  }
+  return { httpStatus: 402 };
+}
 
 async function boundedBody(response) {
   if (!response.body) throw new Error("Provider response body missing.");
@@ -106,7 +116,7 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
       try {
         cost = core.reserveCost({ id: step.id, epoch: step.epoch, requestKey, currency: pricing.currency,
           reservedMinor: reserve, provider: dest.origin, requestHash: tariffHash }, auth,
-        admit);
+        admit, isSearch ? undefined : row => isReconciledModelRejection(row, receipts));
       } catch (error) {
         if (error instanceof BotError && error.code === "BUDGET_EXCEEDED") throw new ModelAdmissionError(error);
         throw error;
@@ -139,7 +149,8 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
       try {
         const response = await fetchImpl(url, { ...options, redirect: "error" });
         if (!response.ok) {
-          core.settleCost({ costId: cost.id, status: "unknown" }, auth);
+          const refusal = !isSearch && response.status === 402 ? balanceRefusal(response, options.headers) : undefined;
+          core.settleCost({ costId: cost.id, status: "unknown" }, auth, refusal);
           await response.body?.cancel();
           return new Response(null, { status: response.status || 502, headers: response.headers });
         }
