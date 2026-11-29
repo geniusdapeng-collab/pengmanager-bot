@@ -75,7 +75,7 @@ test('offline/invalid upstream is retryable without freezing an empty selection;
   const fixture = reader(t,{mode:'fixture'}); assert.deepEqual(await fixture.read(request), []); assert.equal(fixture.calls.length,0);
   const scoped = reader(t);
   for (const narrowed of [{sources:['manual']}, {claimIds:['C-one']}]) {
-    assert.deepEqual(await scoped.read({...request,mandate:{...scope,trustScope:narrowed}}), []);
+    await assert.rejects(scoped.read({...request,mandate:{...scope,trustScope:narrowed}}), { code:'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE' });
   }
   assert.deepEqual(await scoped.read({...request,task:{...task,requiredOutcomes:[]}}), []);
   assert.equal(scoped.calls.length,0);
@@ -97,10 +97,25 @@ test('a named official repository narrows the only network request, unknown and 
   assert.deepEqual(r.calls,['https://api.github.com/repos/langfuse/langfuse/releases/latest']);
   for (const objective of ['AI BOT 日报，仅根据 new/org', 'AI BOT 日报，langfuse/langfuse 以及 news.invalid/other',
     'AI BOT daily: https://github.com/langfuse/langfuse/pull/1', 'AI BOT 日报，请核实 https://unrelated.example/']) {
-    assert.deepEqual(await r.read({...request, mandate:{...scope,objective}}), []);
+    await assert.rejects(r.read({...request, mandate:{...scope,objective}}), { code:'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE' });
   }
   assert.equal(r.calls.length,1);
   const plain = reader(t);
   assert.equal((await plain.read({...request, mandate:{...scope,objective:'AI BOT 日报，读 OPENAI/CODEX。'}}))[0].project,'openai/codex');
   assert.equal(plain.calls.length,1);
+});
+
+
+test('signed feed restrictions intersect the catalog and bound claim IDs cannot authorize new claims', async t => {
+  const feed = {format:'github-releases',repositoryPath:'/openai/codex'};
+  const {read,calls,options} = reader(t, {registeredFeeds:new Map([['owner-codex',feed]])});
+  const mandate = {...scope,trustScope:{sources:['owner-codex']}};
+  const [fact] = await read({...request,mandate});
+  assert.equal(fact.project,'openai/codex');
+  assert.equal(calls.length,1);
+  const narrowClaim = {...mandate,trustScope:{claimIds:[fact.claimId]}};
+  assert.equal((await read({...request,mandate:narrowClaim}))[0].claimId,fact.claimId);
+  const obsoleteReader = createNewsFactReader({...options,
+    resolveClaims: () => [{...fact,claimId:'other-id'}], register() {assert.fail('Must not review unbound evidence');}});
+  await assert.rejects(obsoleteReader({...request,mandate:{...mandate,trustScope:{claimIds:['other-id']}}}), {code:'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE'});
 });

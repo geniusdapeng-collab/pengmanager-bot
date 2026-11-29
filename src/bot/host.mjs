@@ -78,7 +78,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
     const sources = createSources({ dataDir, core, ctx: sys, sources: settings.sources, mode });
     const dev = real && settings.dev ? createDevConnector({ ...settings.dev, mode, apiKey: env.BOT_DEV_API_KEY }) : null;
     const readNewsFacts = createNewsFactReader({ directory: privateDirectory(join(dataDir, "news-sources")), mode,
-      matchesContract: mandate => Boolean(newsBriefContract(mandate)),
+      matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered,
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
       resolveClaims: ids => operations.native.resolveClaims(ids),
       usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });

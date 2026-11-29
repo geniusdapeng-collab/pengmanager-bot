@@ -88,7 +88,7 @@ export function deliveredNewsUrls(core, ctx, mandate, task, now) {
 }
 
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
-  register, resolveClaims, usedUrls }) {
+  register, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
   const cache = new Map();
   function pollRelease(project, at) {
     const cached = cache.get(project);
@@ -130,14 +130,38 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
   return async ({ mandate, task, runReview }) => {
     const scope = mandate.trustScope;
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
-        !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') ||
-        !scope || scope.sources?.length || scope.claimIds?.length) return [];
-    const projects = selectedProjects(mandate.objective);
-    if (!projects.length) return [];
+        !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
+    let projects = selectedProjects(mandate.objective);
+    const unavailable = () => fail(422, 'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE',
+      '本委托限定的来源无法用于官方发行资讯，请核对来源或已审核的事实编号。');
+    if (!projects.length) unavailable();
+    if (scope.sources?.length) {
+      const authorized = scope.sources.map(id => {
+        const feed = registeredFeeds.get(id);
+        if (feed?.format !== 'github-releases') unavailable();
+        const repo = feed.repositoryPath.slice(1).toLowerCase();
+        if (!projects.includes(repo)) unavailable();
+        return repo;
+      });
+      projects = projects.filter(project => authorized.includes(project));
+    }
+    const allowedIds = new Set(scope.claimIds);
+    if (allowedIds.size) {
+      const claims = await resolveClaims([...allowedIds]);
+      if (claims.length !== allowedIds.size) unavailable();
+      const matchedProjects = new Set();
+      for (const fact of claims) {
+        const project = projects.find(repo => fact.sourceUrl.startsWith('https://github.com/' + repo + '/releases/tag/'));
+        if (!project || !fact.reviewedSource || !allowedIds.has(fact.claimId)) unavailable();
+        matchedProjects.add(project);
+      }
+      projects = projects.filter(project => matchedProjects.has(project));
+    }
     const { candidates } = await select(task, mandate, projects, clock());
     const facts = [];
     for (const c of candidates.filter(c => projects.includes(c.project) && isFresh(c.publishedAt, clock()))) {
       const identity = identifySourceCandidate(c);
+      if (allowedIds.size && !allowedIds.has(identity.id)) continue;
       let approved;
       try { approved = await register(c, runReview); }
       catch (error) {
@@ -152,6 +176,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
           fact.reviewedSource.registeredClaimUrl !== c.sourceUrl || !/^[a-f0-9]{64}$/u.test(fact.reviewedSource.claimSourceReview?.hash ?? '')) continue;
       facts.push({ ...fact, project: c.project, version: c.version, publishedAt: c.publishedAt, sourceDigest: approved.sourceDigest });
     }
+    if (allowedIds.size && !facts.length) unavailable();
     return facts;
   };
 }
