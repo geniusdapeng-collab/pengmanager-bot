@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, isNewsBrief, requestNewsNotes } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
 
 const now = Date.parse('2026-06-04T03:00:00Z');
 const objective = '每天整理 AI BOT 的新进展，写一篇图文';
@@ -66,4 +66,26 @@ test('editorial request uses the configured native model with only bounded publi
   assert.equal(sent.sources[0].claimId,fact.claimId);
   assert.equal(sent.sources[0].excerpt,excerpt);
   assert.ok(!request.messages[1].content.includes(fact.sourceDigest));
+});
+
+
+test('public copy applies the site naming rule without changing quoted source bytes or source identity', () => {
+  const exact = 'OpenAI  trace ０１ is restored on replay.';
+  const project = 'openai/agent-sdk', sourceUrl = 'https://github.com/openai/agent-sdk/releases/tag/agent%3D%3D2.4.1';
+  const authored = { ...copy, title:'OpenAI 发布追踪恢复更新', intro:'OpenAI 的任务恢复后可以继续使用之前的追踪记录。', sections:[
+    { ...copy.sections[0], heading:'OpenAI 追踪恢复', body:'OpenAI 的本次发行保留追踪标识。维护者可以在测试环境内保存恢复前后的追踪标识，比较断线后的重放结果。',
+      points:[exact] } ] };
+  const source = {...fact,project,sourceUrl,reviewedSource:{...fact.reviewedSource,registeredClaimUrl:sourceUrl,excerpt:exact,sha256:hashText(exact)}};
+  const brief = make([source],authored);
+  assert.ok(isNewsBrief(brief));
+  for (const field of [brief.title,brief.intro,brief.sections[0].heading,brief.sections[0].body,brief.figure.alt,brief.figure.entries[0].label]) {
+    assert.match(field,/大模型服务商/u);
+  }
+  assert.equal(brief.sources[0].label,project+' · '+version);
+  assert.equal(brief.sources[0].url,sourceUrl);
+  assert.equal(brief.sections[0].sourceUrl,sourceUrl);
+  assert.deepEqual(brief.sections[0].evidence,[exact]);
+  assert.equal(websiteEditionFor(brief),brief);
+  const normalizedOnly = {...authored, sections:[{...authored.sections[0],points:[exact.normalize('NFKC').replaceAll('  ',' ')]}]};
+  assert.equal(make([source],normalizedOnly),null);
 });

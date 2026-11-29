@@ -8,7 +8,7 @@ import { compareGeoRounds, createGeoBotAdapter, normalizeGeoScope } from './oper
 import { describeChannelExceptions, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
-import { buildNewsBrief, isNewsBrief } from './news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -245,7 +245,12 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
   if (task.requiredOutcomes.some(goal => goal.outcome === 'public')) {
     const signedSite = mandate.trustScope.newsSite;
     if (signedSite && operations.newsSite) {
-      const decision = await operations.newsSite.submit({ mandate, task, brief:newsBrief, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
+      // Once a signature exists the site will only accept its original bytes.
+      const signed = operations.newsSite.readOrder(mandate.id,task.id);
+      const edition = signed ? signed.brief : websiteEditionFor(newsBrief);
+      if (!edition) return hold(core,step,auth,operations,{newsBrief, code:'NEWS_EDITORIAL_REVIEW_REQUIRED'});
+      const output = { newsBrief, ...(edition.digest !== newsBrief.digest ? {publicationEdition:edition} : {}) };
+      const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
         reserve:async (orderHash,limitMinor) => {
           const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,
             requestHash:orderHash,currency:'CNY',reservedMinor:limitMinor },auth);
@@ -261,12 +266,12 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
             current.trustScope.newsSite?.fingerprint !== signedSite.fingerprint) {
           fail(409,'NEWS_SITE_SCOPE_CHANGED','官网投稿授权已变更。');
         }
-        await core.checkpoint({id:step.id,epoch:step.epoch,output:{newsBrief}},auth);
+        await core.checkpoint({id:step.id,epoch:step.epoch,output},auth);
       } });
       if (decision.state === 'public_verified') {
-        return report(core,step,auth,'succeeded',{ newsBrief,newsPublication:decision,dataMode:operations.mode });
+        return report(core,step,auth,'succeeded',{ ...output,newsPublication:decision,dataMode:operations.mode });
       }
-      return hold(core,step,auth,operations,{ ...decision,newsBrief });
+      return hold(core,step,auth,operations,{ ...decision,...output });
     }
     const hasTarget = mandate.allowedActions.some(action => action.action === 'publish' && action.visibility === 'public');
     return hold(core, step, auth, operations, { newsBrief,

@@ -10,7 +10,7 @@ import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedRe
 import { createEffectService } from './core-effects.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
-import { isNewsBrief } from './news-brief.mjs';
+import { isNewsBrief, websiteEditionFor } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -983,6 +983,12 @@ export function createBotCore({
         if (known && parse(known.data).digest !== news.digest) fail(409, 'NEWS_BRIEF_CHANGED', '同次任务已记录不同图文。');
         if (!known) pushEvent(ctx, 'news.brief_prepared', { stepId: step.id, digest: news.digest }, task, task.mandate_id, at);
       }
+      const edition = input.output?.publicationEdition ?? news;
+      if (input.output?.publicationEdition && (!isNewsBrief(edition) || !isNewsBrief(news) ||
+          edition.originalDigest !== news.digest || (websiteEditionFor(news)?.digest !== edition.digest &&
+          readNewsOrder?.(task.mandate_id,task.id)?.briefHash !== hash(edition)))) {
+        fail(409,'NEWS_SITE_EDITION_MISMATCH','公开版须保留私稿来源和可复核的命名修订。');
+      }
       const publication = input.output?.newsPublication;
       if (publication !== undefined) {
         const mandate = mandateRow(task.mandate_id,ctx);
@@ -990,7 +996,7 @@ export function createBotCore({
         const original = readNewsPublication?.(mandate.id,task.id);
         if (step.kind !== 'discover' || state !== 'succeeded' || !isNewsBrief(news) || !original ||
             !binding || binding.fingerprint !== publication.fingerprint || binding.origin !== publication.origin ||
-            publication.digest !== news.digest || publication.briefHash !== hash(news) || publication.state !== 'public_verified' ||
+            publication.digest !== edition.digest || publication.briefHash !== hash(edition) || publication.state !== 'public_verified' ||
             hash(original) !== hash(publication) || !parse(task.commitments).some(g => g.outcome === 'public' && (!g.channelId || g.channelId === 'official-site'))) {
           fail(409,'NEWS_SITE_RECEIPT_MISMATCH','官网图文公开回执必须与原稿和真实读取记录一致。');
         }

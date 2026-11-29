@@ -643,9 +643,10 @@ export function createEffectService({
   function authorizedSiteOrder(step, task, mandate, reference, amount) {
     const grant = parse(mandate.config).trustScope.newsSite;
     const order = readNewsOrder?.(mandate.id,task.id);
+    const output = parse(step.output ?? '{}');
     return step.kind === 'discover' && grant && order && reference === order.hash && order.origin === grant.origin &&
       amount === order.limitMinor && amount <= grant.reviewLimitMinor &&
-      order.digest === parse(step.output ?? '{}').newsBrief?.digest;
+      order.digest === (output.publicationEdition ?? output.newsBrief)?.digest;
   }
 
   function reserveCost(input, auth, admitProvider) {

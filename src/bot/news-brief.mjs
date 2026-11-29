@@ -1,3 +1,4 @@
+import { rewriteGenericProductNames } from '../domain/product-naming.mjs';
 import { hashObject, hashText } from '../domain/hash.mjs';
 
 const SHA = /^[a-f0-9]{64}$/u;
@@ -26,6 +27,26 @@ function validSource(fact, now) {
 const prose = (value, min, max) => typeof value === 'string' && value.trim().length >= min && value.length <= max &&
   !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value) && !/https?:\/\//iu.test(value);
 
+// The site applies its existing public naming policy to visible editorial copy.
+// Source references and verbatim evidence always preserve their original bytes.
+function publicCopy(article) {
+  const visible = value => rewriteGenericProductNames(value).value;
+  return { ...article,title:visible(article.title),intro:visible(article.intro),
+    sections:article.sections.map(section=>({...section,heading:visible(section.heading),body:visible(section.body)})),
+    figure:{ ...article.figure,caption:visible(article.figure.caption),alt:visible(article.figure.alt),
+      entries:article.figure.entries.map(entry=>({...entry,label:visible(entry.label)})) } };
+}
+
+export function websiteEditionFor(brief) {
+  if (!isNewsBrief(brief)) return null;
+  const {digest,...original} = brief;
+  const article = publicCopy(original);
+  if (hashObject(article) === digest) return brief;
+  const edition = {...article,originalDigest:digest};
+  const result = {...edition,digest:hashObject(edition)};
+  return isNewsBrief(result) ? result : null;
+}
+
 // Only reviewed bytes support the editorial copy. URLs, timestamps, attribution and chart values
 // are assembled by the worker from the source records, never supplied by the language model.
 export function buildNewsBrief({ facts, now, copy }) {
@@ -39,11 +60,12 @@ export function buildNewsBrief({ facts, now, copy }) {
     const fact = byId.get(row?.claimId);
     if (!fact || !prose(row.heading, 3, 120) || !prose(row.body, 35, 3000) || !Array.isArray(row.points) ||
         !row.points.length || row.points.length > 4) return null;
-    const excerpt = normalized(fact.reviewedSource.excerpt);
+    const excerpt = fact.reviewedSource.excerpt;
     if (!row.points.every(point => typeof point === 'string' && point.trim().length >= 6 && point.length <= 240 &&
-        excerpt.includes(normalized(point)))) return null;
-    const points = row.points.map(normalized);
-    if (points.some((point, index) => points.some((other, j) => j !== index && other.includes(point)))) return null;
+        excerpt.includes(point.trim()))) return null;
+    const points = row.points.map(point => point.trim());
+    const comparable = points.map(normalized);
+    if (comparable.some((point, index) => comparable.some((other, j) => j !== index && other.includes(point)))) return null;
     byId.delete(fact.claimId);
     const label = fact.project + ' · ' + fact.version;
     const claimText = typeof fact.text === 'string' ? fact.text.slice(0,1200) : undefined;
@@ -56,7 +78,9 @@ export function buildNewsBrief({ facts, now, copy }) {
   const article = { schema: 'pengmanager.news-brief/v1', issuedAt: new Date(now).toISOString(), title: copy.title.trim(),
     intro: copy.intro.trim(), sections, sources, figure: { caption: '本期各项目选录的更新要点数',
       alt: entries.map(entry => entry.label + '，' + entry.value + ' 项').join('；'), entries } };
-  return { ...article, digest: hashObject(article) };
+  const rendered = publicCopy(article);
+  const result = { ...rendered, digest: hashObject(rendered) };
+  return isNewsBrief(result) ? result : null;
 }
 
 export function requestNewsNotes(model, { objective, facts }) {
@@ -76,6 +100,7 @@ export function requestNewsNotes(model, { objective, facts }) {
 }
 
 export function isNewsBrief(value) {
+  if (value?.originalDigest !== undefined && !SHA.test(value.originalDigest)) return false;
   if (value?.schema !== 'pengmanager.news-brief/v1' || !SHA.test(value.digest) ||
       !Number.isFinite(Date.parse(value.issuedAt)) || !prose(value.title, 4, 120) || !prose(value.intro, 12, 750) ||
       !Array.isArray(value.sections) || !value.sections.length || value.sections.length > 5 ||

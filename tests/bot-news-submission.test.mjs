@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
-import { buildNewsBrief } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { createBotCore } from '../src/bot/core.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
@@ -133,4 +133,63 @@ test('adding only the target while an issue is being written keeps its signed co
   core.renewMandate(mandateId,{expectedRevision:second.revision,idempotencyKey:'changed-editor-budget',mandate:{
     budget:{currency:'CNY',limitMinor:15,windowMs:7*86400000}}},owner);
   assert.throws(()=>reserve('changed-authority-charge'),{code:'COST_AUTHORIZATION_STALE'});
+});
+
+
+test('a legacy private brief links its separate public edition, while an already signed brief replays byte for byte', async t => {
+  const {digest,...original} = brief;
+  const legacyArticle = {...original,title:'OpenAI 的断线任务可以继续了'};
+  const legacy = {...legacyArticle,digest:hashObject(legacyArticle)};
+  for (const alreadySigned of [false,true]) {
+    const directory = mkdtempSync(join(realpathSync(tmpdir()),'bot-publisher-legacy-'));
+    t.after(()=>rmSync(directory,{recursive:true,force:true}));
+    let sealed, calls = 0;
+    const edition = alreadySigned ? legacy : websiteEditionFor(legacy);
+    const send = async (target,body) => {
+      if (!body) {
+        const html = article.replace(hashObject(brief),hashObject(edition));
+        return {status:200,type:'text/html',body:html};
+      }
+      const submitted = JSON.parse(body);
+      if (sealed) assert.equal(body,sealed);
+      sealed = body;
+      assert.deepEqual(submitted.brief,edition);
+      const receipt = {schema:'pengmanager.news-receipt/v1',state:'public_verified',
+        mandateId:submitted.mandateId,taskId:submitted.taskId,briefHash:hashObject(edition),releaseId:'REL-one',url,snapshotHash,
+        cost:{state:'settled',currency:'CNY',actualMinor:0,receiptRef:hashText('zero-fee-receipt')}};
+      return {status:200,type:'application/json',body:JSON.stringify(receipt)};
+    };
+    let site=createNewsSubmission({directory,origin,clock:()=>issueTime,send});
+    const core=createBotCore({clock:()=>issueTime,readNewsPublication:(...args)=>site.readVerified(...args),readNewsOrder:(...args)=>site.readOrder(...args)});
+    t.after(core.close);
+    const {mandateId,taskId}=core.createQuickTask({objective,requestId:'legacy-signed-'+alreadySigned},owner);
+    const first=core.claim({taskId},worker);
+    core.report({id:first.id,epoch:first.epoch,status:'waiting_input',
+      output:{newsBrief:legacy,code:'NEWS_PUBLICATION_TARGET_REQUIRED',dataMode:'fixture'}},worker);
+    const key=site.describe(mandateId,true);
+    core.configureNewsSite(mandateId,{origin,expectedRevision:1,idempotencyKey:'bind-fixture'},
+      {origin,fingerprint:key.fingerprint,reviewLimitMinor:0},owner);
+    if (alreadySigned) {
+      const mandate=core.getMandate(mandateId,owner),task=core.getTask(taskId,owner);
+      site=createNewsSubmission({directory,origin,clock:()=>issueTime,send:async (_target,body)=>{
+        sealed=body;
+        return {status:503,type:'application/json',body:'{}'};
+      }});
+      assert.equal((await site.submit({mandate,task,brief:legacy,assertAuthorized:()=>{},availableMinor:0})).code,'NEWS_SITE_RECEIPT_PENDING');
+      site=createNewsSubmission({directory,origin,clock:()=>issueTime,send});
+    }
+    const ops=createBotOperations({clock:()=>issueTime,mode:'fixture',newsSite:site,
+      readNewsFacts:async()=>{calls++;return [fact];},native:{mode:'fixture',composeNewsNotes:async()=>{calls++;return {value:copy};}}});
+    await runBotStep(core,ops,core.claim({taskId},worker),worker);
+    const task=core.getTask(taskId,owner), output=task.steps[0].output;
+    assert.equal(task.state,'succeeded');
+    assert.deepEqual(output.newsBrief,legacy);
+    assert.equal(output.newsPublication.digest,edition.digest);
+    if (!alreadySigned) {
+      assert.deepEqual(output.publicationEdition,edition);
+      assert.equal(edition.originalDigest,legacy.digest);
+      assert.match(edition.title,/大模型服务商/u);
+    } else assert.equal(output.publicationEdition,undefined);
+    assert.equal(calls,0);
+  }
 });

@@ -95,7 +95,7 @@ export function createNewsSubmission({ directory, origin: setting, send = exchan
     if (!signed) return null;
     const {signature,...payload} = signed;
     return {hash:hashObject(payload),origin:signed.audience,briefHash:hashObject(signed.brief),
-      digest:signed.brief.digest,limitMinor:signed.budget.limitMinor};
+      digest:signed.brief.digest,brief:signed.brief,limitMinor:signed.budget.limitMinor};
   }
   async function submit({ mandate, task, brief, assertAuthorized, availableMinor, reserve, settle }) {
     const target = mandate.trustScope?.newsSite;
