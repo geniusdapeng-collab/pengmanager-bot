@@ -368,6 +368,11 @@ export class MediaAssets {
   }
   listAssets() { return { items: (this.#store.snapshot().mediaAssets ?? []).map(dto) }; }
   getAsset(id) { return dto(findAsset(this.#store.snapshot(), id)); }
+  recordedUploadName(incoming) {
+    const { keyHash } = context(incoming);
+    const { mediaAssetRequests } = this.#store.snapshot(["mediaAssetRequests"]);
+    return mediaAssetRequests?.find(row => row.keyHash === keyHash)?.result?.name;
+  }
   async upload(readable, metadata, incoming) {
     const ctx = context(incoming);
     if (!object(metadata) || Object.keys(metadata).some(key => !["contentType", "contentLength", "name", "expectedSha256"].includes(key))) {

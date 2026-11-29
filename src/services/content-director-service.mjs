@@ -1436,7 +1436,7 @@ export class ContentDirectorService {
       if (!this.mediaAssets) fail(503, "MEDIA_SERVICE_UNAVAILABLE", "视觉包物化需要媒体服务。");
       if (!this.aiApproval && input.visualRightsConfirmed !== true) fail(422, "VISUAL_RIGHTS_REVIEW_REQUIRED", "此图组需要准确授权来源和允许的用途。");
       const rightsNote = boundedText(input.visualRightsNote, "visualRightsNote", 2000);
-      for (const visual of job.result.visuals) {
+      for (const [index, visual] of job.result.visuals.entries()) {
         const png = visual.artifacts.find(item => item.mime === "image/png");
         if (!png) fail(409, "VISUAL_PNG_MISSING", "视觉包缺少真实 PNG。");
         const bytes = (await this.readArtifact(id, png.name)).bytes;
@@ -1444,10 +1444,13 @@ export class ContentDirectorService {
           ...ctx,
           idempotencyKey: hashObject({ jobId: id, visualId: visual.id, action: "upload" }).slice(0, 64),
         };
+        // The upload fingerprint includes its display name. A retry must retain
+        // the recorded name, including after an upgrade or a change in ordering.
+        const name = this.mediaAssets.recordedUploadName?.(uploadCtx) ?? `图表-${index + 1}.png`;
         const asset = await this.mediaAssets.upload(Readable.from([bytes]), {
           contentType: "image/png",
           contentLength: bytes.length,
-          name: `${visual.id}.png`,
+          name,
           expectedSha256: png.sha256,
         }, uploadCtx);
         const reviewed = await this.mediaAssets.review(asset.id, {
