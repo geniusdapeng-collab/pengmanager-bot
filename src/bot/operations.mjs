@@ -101,7 +101,7 @@ export function createOpportunityInbox(directory) {
 export function createBotOperations({
   nativeApp, mode = 'real', catalog, dev = null, native, geo,
   clock = Date.now, modelReady = false, geoConfigured = false, geoDeploymentProfile,
-  sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, perRequestMetering = false,
+  sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, perRequestMetering = false,
 } = {}) {
   modeOf(mode);
   const resolvedNative = native ?? createNativeBotAdapter({
@@ -116,7 +116,7 @@ export function createBotOperations({
   return Object.freeze({
     mode, clock, catalog: catalog ?? loadOperationsCatalog(), native: resolvedNative, dev, geo: observation,
     modelReady: modelReady || mode === 'fixture', readOpportunity, costPolicy, perRequestMetering,
-    semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate,
+    semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate, readNewsFacts,
     readApproval: nativeApp?.contentDirector?.aiApproval?.readExisting?.bind(nativeApp.contentDirector.aiApproval),
     pollApproval: nativeApp?.contentDirector?.aiApproval?.pollExisting?.bind(nativeApp.contentDirector.aiApproval),
   });

@@ -93,23 +93,28 @@ export function createDaemon({ core, operations, sources, ctx, meter, notify, ti
 export function registrationFromFeeds({ sources, app, approval }) {
   return async ({ task, material, runReview }) => {
     const c = sources.candidate(task);
-    const identity = identifySourceCandidate(c);
-    if (!identity || !c.text || !c.sourceExcerpt || c.sourceUrl !== material.sourceUrl) return null;
-    const { id, sourceDigest } = identity;
-    const candidate = { id, text: c.text, type: "project", state: "draft", publicLevel: "private",
-      source: { url: c.sourceUrl, label: c.sourceLabel, visibility: "public" },
-      evidenceLevel: "B", sensitivity: "low", expiresAt: null };
-    if (!app.store.snapshot(["claims"]).claims.some(row => row.id === id)) {
-      await app.store.mutate({ type: "bot.source_candidate_recorded", actor: "bot-source-reader", payload: { id, sourceDigest }, includeState: false }, state => {
-        if (!state.claims.some(row => row.id === id)) state.claims.push(candidate);
-      });
-    }
-    const review = {
-      review: input => runReview(input, request => approval.review(request ?? input)),
-    };
-    const row = await app.service.approveClaim(id, { publicLevel: "approved_public", sourceExcerpt: c.sourceExcerpt },
-      { actor: "bot-independent-fact-review", aiApproval: review });
-    if (row.state !== "approved" || !row.aiReview) return null;
-    return { claimId: id, sourceUrl: c.sourceUrl, sourceDigest };
+    if (!c || c.sourceUrl !== material.sourceUrl) return null;
+    return approveSourceCandidate({ app, approval, candidate: c, runReview });
   };
+}
+
+export async function approveSourceCandidate({ app, approval, candidate: c, runReview }) {
+  const identity = identifySourceCandidate(c);
+  if (!identity || !c.text || !c.sourceExcerpt) return null;
+  const { id, sourceDigest } = identity;
+  const candidate = { id, text: c.text, type: "project", state: "draft", publicLevel: "private",
+    source: { url: c.sourceUrl, label: c.sourceLabel, visibility: "public" },
+    evidenceLevel: "B", sensitivity: "low", expiresAt: null };
+  if (!app.store.snapshot(["claims"]).claims.some(row => row.id === id)) {
+    await app.store.mutate({ type: "bot.source_candidate_recorded", actor: "bot-source-reader", payload: { id, sourceDigest }, includeState: false }, state => {
+      if (!state.claims.some(row => row.id === id)) state.claims.push(candidate);
+    });
+  }
+  const review = {
+    review: input => runReview(input, request => approval.review(request ?? input)),
+  };
+  const row = await app.service.approveClaim(id, { publicLevel: "approved_public", sourceExcerpt: c.sourceExcerpt },
+    { actor: "bot-independent-fact-review", aiApproval: review });
+  if (row.state !== "approved" || !row.aiReview) return null;
+  return { claimId: id, sourceUrl: c.sourceUrl, sourceDigest };
 }

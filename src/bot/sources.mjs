@@ -14,7 +14,7 @@ function publicLink(value, { syntheticNetwork = false } = {}) {
   } catch { return null; }
 }
 
-async function boundedJson(response) {
+export async function boundedFeedJson(response) {
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
@@ -114,7 +114,7 @@ export function createSources({ dataDir, core, ctx, sources = [], mode, clock = 
         const response = await fetchImpl(source.url, { headers, redirect: "error", signal: AbortSignal.timeout(12_000) });
         if (response.status === 304) { state.error = null; continue; }
         if (!response.ok) throw new Error("FEED_HTTP_" + response.status);
-        const doc = await boundedJson(response);
+        const doc = await boundedFeedJson(response);
         const items = source.format === "github-releases" ? doc : doc.items;
         if (!Array.isArray(items)) throw new Error("INVALID_FEED");
         if (!allowsSource(source.id)) continue;
