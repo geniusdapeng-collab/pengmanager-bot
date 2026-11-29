@@ -629,6 +629,17 @@ export function createEffectService({
     return all('SELECT * FROM costs WHERE scope = ? ORDER BY rowid DESC LIMIT 500', ctx.scope).map(costView);
   }
 
+  function contentCostAuthorized(step, task, mandate) {
+    if (mandate.version === task.mandate_version) return true;
+    if (step.kind !== 'discover' || !parse(task.commitments).some(g => g.id === 'daily-news-brief' && g.outcome === 'result')) return false;
+    // Binding the site changes no content terms. Preserve the already accepted
+    // issue's model budget only across an unbroken series of site-only revisions.
+    const changes = get(`SELECT count(DISTINCT json_extract(data,'$.revision')) AS n FROM events
+      WHERE mandate_id = ? AND type = 'mandate.news_site_changed' AND json_extract(data,'$.revision') BETWEEN ? AND ?`,
+      mandate.id, task.mandate_version + 1, mandate.version);
+    return changes.n === mandate.version - task.mandate_version;
+  }
+
   function authorizedSiteOrder(step, task, mandate, reference, amount) {
     const grant = parse(mandate.config).trustScope.newsSite;
     const order = readNewsOrder?.(mandate.id,task.id);
@@ -646,7 +657,7 @@ export function createEffectService({
       const task = taskRow(step.task_id, ctx);
       const mandate = requireLiveTask(task, ctx, step.kind === 'observe' ? 'observe' : 'prepare', at);
       const siteCost = input.provider === 'signed_editorial_submission';
-      const currentGrant = siteCost ? authorizedSiteOrder(step,task,mandate,input.requestHash,input.reservedMinor) : mandate.version === task.mandate_version;
+      const currentGrant = siteCost ? authorizedSiteOrder(step,task,mandate,input.requestHash,input.reservedMinor) : contentCostAuthorized(step,task,mandate);
       if (!currentGrant) fail(409, 'COST_AUTHORIZATION_STALE', 'The task was accepted under another mandate revision.');
       const requestKey = key(input.requestKey ?? input.idempotencyKey);
       const id = `cost-${hash([ctx.scope, task.id, step.id, requestKey]).slice(0, 42)}`;
@@ -707,7 +718,7 @@ export function createEffectService({
       assertNoPendingRevocation(ctx);
       const data = parse(row.data);
       if (row.step_id !== step.id || row.mandate_id !== mandate.id || data.epoch !== step.epoch || data.reservedBy !== ctx.actorId ||
-        (data.provider === 'signed_editorial_submission' ? !authorizedSiteOrder(step,task,mandate,data.nativeOrderRef,row.reserved) : task.mandate_version !== mandate.version)) {
+        (data.provider === 'signed_editorial_submission' ? !authorizedSiteOrder(step,task,mandate,data.nativeOrderRef,row.reserved) : !contentCostAuthorized(step,task,mandate))) {
         fail(409, 'COST_AUTHORIZATION_STALE', 'This reservation cannot be dispatched by an old lease or mandate revision.');
       }
       const availability = budgetView(mandate, at);

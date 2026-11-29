@@ -118,3 +118,19 @@ test('absent or expired bindings, changed target scopes and mismatched receipts 
   assert.equal((await submit()).code,'NEWS_SITE_GRANT_EXPIRED');
   assert.equal(requests,2);
 });
+
+test('adding only the target while an issue is being written keeps its signed content budget; a later budget change fences it', t=>{
+  const core=createBotCore({clock:()=>issueTime});
+  t.after(core.close);
+  const {mandateId,taskId}=core.createQuickTask({objective,requestId:'bind-during-edit'},owner);
+  const step=core.claim({taskId},worker);
+  const second=core.configureNewsSite(mandateId,{origin,expectedRevision:1,idempotencyKey:'target-while-editing'},
+    {origin,fingerprint:'a'.repeat(64),reviewLimitMinor:80},owner);
+  const reserve=key=>core.reserveCost({id:step.id,epoch:step.epoch,requestKey:key,provider:'fixture-editor',currency:'CNY',reservedMinor:2},worker);
+  const charge=reserve('original-editor-cost');
+  assert.equal(core.markCostDispatched({id:step.id,epoch:step.epoch,costId:charge.id},worker).execute,true);
+  core.settleCost({costId:charge.id,status:'settled',actualMinor:1,providerRef:'original-editor-usage',evidenceRef:'fixture-receipt'},worker);
+  core.renewMandate(mandateId,{expectedRevision:second.revision,idempotencyKey:'changed-editor-budget',mandate:{
+    budget:{currency:'CNY',limitMinor:15,windowMs:7*86400000}}},owner);
+  assert.throws(()=>reserve('changed-authority-charge'),{code:'COST_AUTHORIZATION_STALE'});
+});

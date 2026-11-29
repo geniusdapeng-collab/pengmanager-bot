@@ -692,8 +692,10 @@ export function createBotCore({
 
   function cancelLeases(task, ctx, at, next) {
     const keepObservations = next === 'expired';
-    const leasedSteps = all("SELECT * FROM steps WHERE task_id = ? AND state = 'leased' AND kind != 'reconcile' AND (? = 0 OR kind != 'observe')",
-      task.id, Number(keepObservations));
+    const leasedSteps = all(`SELECT s.* FROM steps s WHERE s.task_id = ? AND s.kind != 'reconcile' AND (? = 0 OR s.kind != 'observe')
+      AND (s.state = 'leased' OR (s.state IN ('queued','paused','waiting_input') AND EXISTS (
+        SELECT 1 FROM costs c WHERE c.step_id = s.id AND c.state = 'dispatched' AND json_extract(c.data,'$.provider') = 'signed_editorial_submission'
+      )))`, task.id, Number(keepObservations));
     for (const step of leasedSteps) markUncertain(step, task, ctx, at, 'stopped');
     const blockedState = next === 'paused' ? 'paused' : 'cancelled';
     run(`UPDATE steps SET state = ?, lease_until = NULL, holder = NULL
