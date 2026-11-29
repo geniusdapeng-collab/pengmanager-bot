@@ -15,7 +15,7 @@ const ASSETS = {
 };
 const BROWSER_EMPTY = Object.freeze({ configured: false, stopped: false, targets: [], leases: [], audit: [] });
 const ID = '([A-Za-z0-9][A-Za-z0-9_.:@-]{0,159})';
-const MANDATE_PATH = new RegExp(`^/mandates/${ID}(?:/(outcomes|revoke|renew))?$`, 'u');
+const MANDATE_PATH = new RegExp(`^/mandates/${ID}(?:/(outcomes|revoke|renew|run-today))?$`, 'u');
 const TASK_PATH = new RegExp(`^/tasks/${ID}(?:/(controls|events|decisions|owner-receipts|illustrations|revision-preview))?$`, 'u');
 const BROWSER_LEASE = new RegExp(`^/browser/leases/${ID}/(connect|release)$`, 'u');
 const NOTICE = new RegExp(`^/notifications/${ID}/ack$`, 'u');
@@ -386,6 +386,10 @@ export function createBotHttp({
     if (mandate?.[2] === 'renew' || mandate && !mandate[2] && request.method === 'PATCH') {
       method(request, 'PATCH', 'POST');
       return sendJson(response, 200, core.renewMandate(mandate[1], input, role));
+    }
+    if (mandate?.[2] === 'run-today') {
+      method(request, 'POST');
+      return sendJson(response, 202, core.runToday(mandate[1], input, role));
     }
     if (mandate?.[2] === 'revoke') {
       method(request, 'POST');

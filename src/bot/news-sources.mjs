@@ -1,0 +1,185 @@
+import { join } from 'node:path';
+import { DAY, WEEK, fail } from './core-store.mjs';
+import { digest, putRecord, readRecord } from './files.mjs';
+import { scanSensitiveText } from '../domain/policy.mjs';
+import { boundedFeedJson, identifySourceCandidate } from './sources.mjs';
+
+// Only the publishers' release APIs are read. User text and links inside a release
+// never become a fetch target, a trust grant or a source of publication authority.
+const PROJECTS = [
+  'anthropics/claude-code', 'google/adk-python', 'github/copilot-cli', 'huggingface/transformers',
+  'langchain-ai/deepagents', 'langchain-ai/langgraph', 'langfuse/langfuse', 'ollama/ollama',
+  'openai/codex', 'openai/openai-agents-python', 'open-webui/open-webui', 'pydantic/pydantic-ai',
+];
+const TAG = /^[A-Za-z0-9][A-Za-z0-9._+=-]{0,95}$/u;
+
+function selectedProjects(objective = '') {
+  const selected = new Set();
+  let unsupported = false;
+  function select(name) {
+    const project = PROJECTS.find(value => value === name.toLowerCase());
+    if (project) selected.add(project);
+    else unsupported = true;
+  }
+  const remaining = objective.replace(/https?:\/\/[^\s<>"'`\[\]“”‘’、，。；！？（）)]+/giu, (value, offset) => {
+    // Publication text grants no network access. Only source URLs constrain the official feed set.
+    const prefix = objective.slice(0, offset);
+    if (/(?:发布|刊登|发表)(?:到|至|在)\s*(?:官网|网站)?\s*$|\bpublish(?: it)? (?:to|on)\s*$/iu.test(prefix)) return ' ';
+    try {
+      const url = new URL(value.replace(/[.,;!]+$/u, ''));
+      const repo = /^\/([\w.-]+\/[\w.-]+)\/?$/u.exec(url.pathname);
+      if (url.origin !== 'https://github.com' || url.username || url.password || url.search || url.hash || !repo) unsupported = true;
+      else select(repo[1]);
+    } catch { unsupported = true; }
+    return ' ';
+  });
+  for (const ref of remaining.matchAll(/(?<![\w./-])([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)(?![\w/-])/gu)) {
+    select(ref[1].replace(/\.+$/u, ''));
+  }
+  if (unsupported || /(?:不要|排除|禁止)(?:使用|采集|引用)?\s*(?:GitHub|发行说明)/iu.test(objective)) return [];
+  if (selected.size) return [...selected];
+  if (/(?:仅|只)(?:参考|采用|根据|采集|允许)/u.test(objective)) return [];
+  return PROJECTS;
+}
+
+function isFresh(publishedAt, now) {
+  const published = Date.parse(publishedAt);
+  return typeof publishedAt === 'string' && Number.isFinite(published) && published <= now && now - published <= WEEK;
+}
+
+export function releaseCandidate(project, release, now) {
+  if (!PROJECTS.includes(project) || release?.draft !== false || release.prerelease !== false ||
+      typeof release.body !== 'string' || !TAG.test(release.tag_name ?? '') ||
+      !isFresh(release.published_at, now)) return null;
+  const version = release.tag_name;
+  const sourceUrl = 'https://github.com/' + project + '/releases/tag/' + encodeURIComponent(version);
+  if (release.html_url !== sourceUrl) return null;
+  const publishedAt = new Date(release.published_at).toISOString();
+  const body = release.body.replaceAll('\r\n', '\n').slice(0, 4900).trim();
+  if (scanSensitiveText(body).length) return null;
+  // Keep exact source lines in the signed excerpt. Derive a short claim from
+  // substantive note text, ignoring link-only headings, code and release bumps.
+  const statements = [];
+  let fenced = false;
+  for (const line of body.split('\n')) {
+    if (/^\s*`{3}/u.test(line)) { fenced = !fenced; continue; }
+    if (fenced || /^\s*(?:#|[>|<]|\[|https?:\/\/)/u.test(line)) continue;
+    const statement = line.trim().replace(/^[-*+]\s+/u, '')
+      .replace(/\s*\(\[(?:#?\w+)\]\(https?:\/\/[^\s)]+\)\)/gu, '')
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^\s)]+\)/gu, '$1')
+      .replace(/\s+by @\S+ in https?:\/\/\S+/gu, '').replaceAll('**','').trim();
+    if (statement.length >= 24 && !/^(?:release(?:\b|\()|chore\b|(?:special )?thanks?\b|contributors?\b|changes since\b|full changelog|pip install\b)/iu.test(statement)) {
+      statements.push(statement);
+      if (statements.length === 3) break;
+    }
+  }
+  if (!statements.length) return null;
+  const header = `${project} · ${version} · ${publishedAt}`;
+  return { project, version, publishedAt, sourceUrl, sourceLabel: project + ' · GitHub Releases',
+    sourceExcerpt: `${header}\n\n${body}`, text: (header + '\n' + statements.join('\n')).slice(0, 1200) };
+}
+
+export function deliveredNewsUrls(core, ctx, mandate, task, now) {
+  const urls = new Set();
+  for (const previous of core.listTasks({ mandateId: mandate.id }, ctx)) {
+    if (previous.id === task.id || previous.createdAt < now - WEEK - DAY) continue;
+    for (const step of core.getTask(previous.id, ctx).steps) {
+      for (const source of step.output?.newsBrief?.sources ?? []) urls.add(source.url);
+    }
+  }
+  return urls;
+}
+
+export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
+  register, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
+  const cache = new Map();
+  function pollRelease(project, at) {
+    const cached = cache.get(project);
+    if (cached && at - cached.startedAt < 15 * 60_000) return cached.read;
+    const read = (async () => {
+      const response = await fetchImpl(`https://api.github.com/repos/${project}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PengManager-BOT' },
+        redirect: 'error', signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error('Release source returned HTTP ' + response.status);
+      }
+      return releaseCandidate(project, await boundedFeedJson(response), at);
+    })();
+    cache.set(project, { startedAt: at, read });
+    return read;
+  }
+
+  async function select(task, mandate, projects, at) {
+    const key = digest(JSON.stringify([mandate.id, task.id]));
+    const frozen = readRecord(join(directory, key + '.json'));
+    if (frozen) return frozen;
+    const used = usedUrls(mandate, task, at);
+    const reads = await Promise.allSettled(projects.map(project => pollRelease(project, at)));
+    const available = reads.filter(read => read.status === 'fulfilled');
+    const candidates = available.map(row => row.value).filter(item => item && !used.has(item.sourceUrl))
+      .sort((a,b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt) || a.project.localeCompare(b.project))
+      .slice(0, 2);
+    if (!candidates.length && available.length < projects.length) {
+      fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法核对部分官方发行源，稍后继续本次任务。');
+    }
+    // An empty read is transient. A restart should poll again, while a partially
+    // reviewed selection must keep the original source text and cost identity.
+    if (!candidates.length) return { candidates };
+    return putRecord(directory, key, { mandateId: mandate.id, taskId: task.id, candidates });
+  }
+
+  return async ({ mandate, task, runReview }) => {
+    const scope = mandate.trustScope;
+    if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
+        !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
+    let projects = selectedProjects(mandate.objective);
+    const unavailable = () => fail(422, 'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE',
+      '本委托限定的来源无法用于官方发行资讯，请核对来源或已审核的事实编号。');
+    if (!projects.length) unavailable();
+    if (scope.sources?.length) {
+      const authorized = scope.sources.map(id => {
+        const feed = registeredFeeds.get(id);
+        if (feed?.format !== 'github-releases') unavailable();
+        const repo = feed.repositoryPath.slice(1).toLowerCase();
+        if (!projects.includes(repo)) unavailable();
+        return repo;
+      });
+      projects = projects.filter(project => authorized.includes(project));
+    }
+    const allowedIds = new Set(scope.claimIds);
+    if (allowedIds.size) {
+      const claims = await resolveClaims([...allowedIds]);
+      if (claims.length !== allowedIds.size) unavailable();
+      const matchedProjects = new Set();
+      for (const fact of claims) {
+        const project = projects.find(repo => fact.sourceUrl.startsWith('https://github.com/' + repo + '/releases/tag/'));
+        if (!project || !fact.reviewedSource || !allowedIds.has(fact.claimId)) unavailable();
+        matchedProjects.add(project);
+      }
+      projects = projects.filter(project => matchedProjects.has(project));
+    }
+    const { candidates } = await select(task, mandate, projects, clock());
+    const facts = [];
+    for (const c of candidates.filter(c => projects.includes(c.project) && isFresh(c.publishedAt, clock()))) {
+      const identity = identifySourceCandidate(c);
+      if (allowedIds.size && !allowedIds.has(identity.id)) continue;
+      let approved;
+      try { approved = await register(c, runReview); }
+      catch (error) {
+        if (['AI_APPROVAL_NEEDS_EVIDENCE','AI_APPROVAL_REJECTED'].includes(error.code)) continue;
+        throw error;
+      }
+      if (approved?.claimId !== identity.id || approved.sourceDigest !== identity.sourceDigest) continue;
+      const [fact] = await resolveClaims([approved.claimId]);
+      if (fact?.state !== 'approved' || fact.claimId !== approved.claimId || fact.sourceUrl !== c.sourceUrl ||
+          fact.text !== c.text || fact.reviewedSource?.sha256 !== digest(c.sourceExcerpt) ||
+          fact.reviewedSource.excerpt !== c.sourceExcerpt || fact.reviewedSource.claimId !== approved.claimId ||
+          fact.reviewedSource.registeredClaimUrl !== c.sourceUrl || !/^[a-f0-9]{64}$/u.test(fact.reviewedSource.claimSourceReview?.hash ?? '')) continue;
+      facts.push({ ...fact, project: c.project, version: c.version, publishedAt: c.publishedAt, sourceDigest: approved.sourceDigest });
+    }
+    if (allowedIds.size && !facts.length) unavailable();
+    return facts;
+  };
+}

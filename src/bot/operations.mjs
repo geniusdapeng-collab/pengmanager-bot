@@ -7,6 +7,8 @@ import { createIllustrationInbox, createNativeBotAdapter } from './operations-na
 import { compareGeoRounds, createGeoBotAdapter, normalizeGeoScope } from './operations-geo.mjs';
 import { describeChannelExceptions, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
 import { identifySourceCandidate } from './sources.mjs';
+import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
+import { buildNewsBrief, isNewsBrief } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -99,7 +101,7 @@ export function createOpportunityInbox(directory) {
 export function createBotOperations({
   nativeApp, mode = 'real', catalog, dev = null, native, geo,
   clock = Date.now, modelReady = false, geoConfigured = false, geoDeploymentProfile,
-  sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, perRequestMetering = false,
+  sourceInbox, illustrationInbox, resolveOpportunity, costPolicy, semanticPlanner, registerCandidate, readNewsFacts, perRequestMetering = false,
 } = {}) {
   modeOf(mode);
   const resolvedNative = native ?? createNativeBotAdapter({
@@ -114,7 +116,7 @@ export function createBotOperations({
   return Object.freeze({
     mode, clock, catalog: catalog ?? loadOperationsCatalog(), native: resolvedNative, dev, geo: observation,
     modelReady: modelReady || mode === 'fixture', readOpportunity, costPolicy, perRequestMetering,
-    semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate,
+    semanticPlanner: semanticPlanner ?? resolvedNative.assessOpportunity, registerCandidate, readNewsFacts,
     readApproval: nativeApp?.contentDirector?.aiApproval?.readExisting?.bind(nativeApp.contentDirector.aiApproval),
     pollApproval: nativeApp?.contentDirector?.aiApproval?.pollExisting?.bind(nativeApp.contentDirector.aiApproval),
   });
@@ -221,7 +223,37 @@ function hold(core, step, auth, operations, result, required = true) {
   });
 }
 
+async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
+  let newsBrief = step.output?.newsBrief;
+  if (!isNewsBrief(newsBrief)) {
+    const runReview = chargeReview(core, operations, step, auth);
+    const facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
+    if (!facts.length) return hold(core, step, auth, operations, { state: 'retry', code: 'NEWS_SOURCE_MATERIAL_PENDING' });
+    if (!operations.modelReady || !operations.native.composeNewsNotes) {
+      return hold(core, step, auth, operations, { code: 'BOT_MODEL_UNCONFIGURED' });
+    }
+    const objective = mandate.objective;
+    const now = operations.clock();
+    const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
+    const draft = await paidAction(core, operations, step, auth, 'news_brief_edit',
+      () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity });
+    newsBrief = buildNewsBrief({ objective, facts, now, copy: draft?.value });
+    if (!isNewsBrief(newsBrief)) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
+    await core.checkpoint({ id: step.id, epoch: step.epoch, output: { newsBrief } }, auth);
+    step.output = { newsBrief };
+  }
+  if (task.requiredOutcomes.some(goal => goal.outcome === 'public')) {
+    const hasTarget = mandate.allowedActions.some(action => action.action === 'publish' && action.visibility === 'public');
+    return hold(core, step, auth, operations, { newsBrief,
+      code: hasTarget ? 'NEWS_PUBLICATION_READBACK_REQUIRED' : 'NEWS_PUBLICATION_TARGET_REQUIRED' });
+  }
+  return report(core, step, auth, 'succeeded', { newsBrief, dataMode: operations.mode });
+}
+
 async function discovery(core, operations, step, auth, task, mandate) {
+  if (newsBriefContract(mandate) && task.requiredOutcomes.some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result')) {
+    return prepareNewsBrief(core, operations, step, auth, task, mandate);
+  }
   let material;
   if (task.input.sourceId) material = await operations.readOpportunity?.(task);
   else material = task.input.opportunity ?? task.input;
@@ -233,6 +265,7 @@ async function discovery(core, operations, step, auth, task, mandate) {
     const sourceClaims = opportunity.facts.map(({ claimId, state, expiresAt, sourceUrl }) => ({ claimId, state, expiresAt, sourceUrl }));
     const privateWork = { kind: 'research', title: opportunity.title,
       state: sourceClaims.length ? 'registered_evidence' : 'evidence_gap', claims: sourceClaims };
+    if (!sourceClaims.length) return hold(core, step, auth, operations, { privateWork, code: 'PUBLIC_CLAIM_REQUIRED' });
     return report(core, step, auth, 'succeeded', { privateWork, dataMode: operations.mode });
   }
   const candidateIdentity = identifySourceCandidate(material.candidate);
@@ -397,8 +430,12 @@ async function prepare(core, operations, step, auth, task, mandate) {
         typeof body !== 'string' || !body.trim() || body.length > 100_000) {
       return hold(core, step, auth, operations, { code: 'BOT_PRIVATE_DRAFT_UNAVAILABLE', jobId: result.jobId });
     }
-    return report(core, step, auth, 'succeeded', { jobId: result.jobId, contentHash: result.contentHash, dataMode: operations.mode,
-      privateWork: { kind: 'draft', state: 'prepared', title, body } });
+    const output = { jobId: result.jobId, contentHash: result.contentHash, dataMode: operations.mode,
+      privateWork: { kind: 'draft', state: 'prepared', title, body } };
+    if (task.requiredOutcomes.some(goal => goal.id === PUBLICATION_GOAL)) {
+      return hold(core, step, auth, operations, { ...output, code: 'NEWS_PUBLICATION_TARGET_REQUIRED' });
+    }
+    return report(core, step, auth, 'succeeded', output);
   }
   const activeChannels = task.channels.filter(row => channelIds.includes(row.channelId));
   return report(core, step, auth, 'succeeded', { jobId: result.jobId, contentHash: result.contentHash, dataMode: operations.mode }, {
@@ -582,7 +619,11 @@ export async function runBotStep(core, operations, step, auth) {
   }
   try {
     const task = await core.getTask(step.taskId, auth);
-    const mandate = await core.getMandate(step.mandateId, auth);
+    let mandate = await core.getMandate(step.mandateId, auth);
+    // Keep the private preparatory work available even when the publication
+    // request has no target grant. A receipt still owes the public outcome.
+    const unboundPublication = !mandate.allowedActions.length && task.requiredOutcomes.some(goal => goal.id === PUBLICATION_GOAL);
+    if (unboundPublication && !newsBriefContract(mandate)) mandate = { ...mandate, workMode: 'draft_only' };
     if (mandate.workMode === 'research_only' && !['discover', 'research'].includes(step.kind) ||
         mandate.workMode === 'draft_only' && !['discover', 'research', 'prepare'].includes(step.kind)) {
       return hold(core, step, auth, operations, { code: 'PRIVATE_WORK_SCOPE_CONFLICT' });
@@ -599,7 +640,7 @@ export async function runBotStep(core, operations, step, auth) {
     }
   } catch (error) {
     const code = stateCode(error, 'BOT_NATIVE_OPERATION_FAILED');
-    if (PENDING_REVIEW.has(code)) return hold(core, step, auth, operations, {
+    if (PENDING_REVIEW.has(code) || code === 'BOT_NEWS_SOURCES_UNAVAILABLE') return hold(core, step, auth, operations, {
       state: 'retry', code, ...(error.botPendingCostId ? { pendingCostId: error.botPendingCostId } : {}),
     });
     if (['STALE_LEASE', 'OPERATIONS_LEASE_SCOPE_DENIED'].includes(code)) throw error;

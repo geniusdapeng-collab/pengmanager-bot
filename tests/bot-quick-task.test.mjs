@@ -118,6 +118,8 @@ test('private drafting with missing material asks for input; the research path r
   assert.equal(research.state, 'succeeded');
   assert.deepEqual(research.steps[0].output.privateWork.claims, [approved]);
   const gap = await run('研究陌生行业的事实和出处。', 'research-gap', []);
+  assert.equal(gap.state, 'waiting_input');
+  assert.equal(gap.steps[0].output.code, 'PUBLIC_CLAIM_REQUIRED');
   assert.equal(gap.steps[0].output.privateWork.state, 'evidence_gap');
   assert.equal(core.listCosts(owner).length, 0);
 });

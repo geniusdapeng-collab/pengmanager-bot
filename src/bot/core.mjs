@@ -8,7 +8,9 @@ import {
 } from './core-plans.mjs';
 import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedResponse } from "./draft-continuation.mjs";
 import { createEffectService } from './core-effects.mjs';
-import { quickMandate, quickTaskRequest } from './quick-task.mjs';
+import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
+
+import { isNewsBrief } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -277,7 +279,7 @@ export function createBotCore({
     return transaction(() => replay(ctx, 'quick-task.create', requestId, request, () => {
       assertNoPendingRevocation(ctx);
       const mandateId = `mandate-${hash(['quick-task', ctx.scope, ctx.actorId, requestId]).slice(0, 40)}`;
-      const mandate = acceptMandate(mandateId, ctx, request, at => quickMandate(objective, at, selectClaimIds(objective)));
+      const mandate = acceptMandate(mandateId, ctx, request, at => quickMandate(objective, at, selectClaimIds(objective), request.timeZone));
       const task = acceptTask({ title: objective, kind: 'discover',
         input: { opportunity: { title: objective }, provenance: 'owner_request' } }, mandate, 'quick-task:initial', ctx);
       return { taskId: task.id, mandateId };
@@ -435,7 +437,10 @@ export function createBotCore({
     const latestPossible = mandate.expires_at;
     const requested = input.deadlineAt === undefined || input.deadlineAt === null ? null : instant(input.deadlineAt, 'deadlineAt');
     const windowEnd = config.resultWindowMs ? at + config.resultWindowMs : Infinity;
-    const cutoff = Math.min(requested ?? Infinity, latestPossible ?? Infinity, windowEnd);
+    // A previous issue cannot keep polling into the next issue's scheduled window.
+    const nextIssue = triggerKey.startsWith('schedule:') && newsBriefContract(config)
+      ? input.input.scheduledFor + config.schedule.intervalMs : Infinity;
+    const cutoff = Math.min(requested ?? Infinity, latestPossible ?? Infinity, windowEnd, nextIssue);
     const deadlineAt = Number.isFinite(cutoff) ? cutoff : null;
     if (deadlineAt !== null && at >= deadlineAt) fail(422, 'DEADLINE_EXPIRED', 'The task deadline is already due.');
     const payload = { ...object(input.input ?? input.payload ?? {}, 'task payload') };
@@ -443,7 +448,8 @@ export function createBotCore({
     if (payload.adminOnly === true && (input.kind !== 'review' || ctx.role !== 'owner' || config.trustScope.adminReviews !== true)) {
       fail(403, 'ADMIN_REVIEW_NOT_AUTHORIZED', 'Administrative review needs a dedicated owner mandate and the independent review work kind.');
     }
-    const commitments = payload.adminOnly === true ? [] : config.requiredOutcomes;
+    const isIntentRun = triggerKey === 'quick-task:initial' || triggerKey.startsWith('schedule:');
+    const commitments = payload.adminOnly === true ? [] : isIntentRun ? intentOutcomes(config) : config.requiredOutcomes;
     const row = { id, scope: ctx.scope, mandate_id: mandate.id, trigger_key: triggerKey,
       title: string(input.title ?? config.objective, 'title', 1600), state: 'queued', version: 1,
       priority: integer(input.priority ?? 0, 'priority', 0, 100), created_at: at, deadline_at: deadlineAt,
@@ -466,6 +472,42 @@ export function createBotCore({
       return replay(ctx, `task.create:${mandate.id}`, input.idempotencyKey, input, () => {
         const triggerKey = `manual:${hash([ctx.actorId, input.idempotencyKey])}`;
         return taskView(acceptTask(input, mandate, triggerKey, ctx), true);
+      });
+    });
+  }
+
+  function acceptOccurrence(mandate, scheduledFor, missedOccurrences, ctx, at) {
+    const config = parse(mandate.config);
+    return acceptTask({ title: config.objective, input: { trigger: 'schedule', scheduledFor, missedOccurrences } },
+      mandate, `schedule:${scheduledFor}`, ctx, at);
+  }
+
+  // Early dispatch uses exactly the key the scheduler will consume. It cannot
+  // bring forward tomorrow's job or allow a caller to change today's inputs.
+  function runToday(id, input, auth) {
+    const ctx = identity(auth, ['owner']);
+    assertOperational();
+    object(input, 'run today');
+    if (Object.keys(input).some(field => field !== 'idempotencyKey')) fail(422, 'DAILY_RUN_INPUT_SCOPE', '今日任务沿用原委托范围。');
+    return transaction(() => {
+      assertNoPendingRevocation(ctx);
+      const mandate = mandateRow(id, ctx, true);
+      return replay(ctx, `mandate.today:${id}`, input.idempotencyKey, input, () => {
+        const at = now();
+        assertActive(mandate, at);
+        const config = parse(mandate.config);
+        if (config.schedule.intervalMs !== DAY) fail(409, 'DAILY_MANDATE_REQUIRED', '此操作只适用于每日任务。');
+        const day = new Intl.DateTimeFormat('en-CA', { timeZone: config.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+        const initial = get("SELECT * FROM tasks WHERE mandate_id = ? AND trigger_key = 'quick-task:initial'", id);
+        if (initial && day.format(initial.created_at) === day.format(at)) return taskView(initial);
+        const start = config.schedule.startsAt;
+        const past = start + Math.floor((at - start) / DAY) * DAY;
+        const slot = [past, past + DAY].find(value => value >= start && day.format(value) === day.format(at));
+        if (slot === undefined || (mandate.expires_at !== null && slot >= mandate.expires_at)) {
+          fail(409, 'NO_DAILY_OCCURRENCE', '委托的执行期限内今天没有计划运行。');
+        }
+        const missed = Math.max(0, Math.floor((slot - mandate.next_run_at) / DAY));
+        return taskView(acceptOccurrence(mandate, slot, missed, ctx, at));
       });
     });
   }
@@ -549,6 +591,9 @@ export function createBotCore({
         AND (? IS NULL OR o.epoch_day = ?) LIMIT 1`, task.id, item.channelId ?? null, item.channelId ?? null, item.day ?? null, item.day ?? null));
     }
     if (item.outcome === 'result') {
+      if (item.id === NEWS_BRIEF_GOAL) {
+        return Boolean(get("SELECT seq FROM events WHERE task_id = ? AND type = 'news.brief_prepared' LIMIT 1", task.id));
+      }
       return Boolean(get("SELECT id FROM steps WHERE task_id = ? AND state = 'succeeded' AND output IS NOT NULL LIMIT 1", task.id));
     }
     if (item.outcome === 'prepared') {
@@ -880,7 +925,7 @@ export function createBotCore({
       let state = status;
       let due = step.due_at;
       if (status === 'retry') {
-        const awaitsOriginal = step.kind === 'reconcile' || ['AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
+        const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SOURCE_MATERIAL_PENDING', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
           'SIGNED_ILLUSTRATIONS_REQUIRED', 'CONTENT_JOB_BUSY', 'AI_APPROVAL_PROVIDER_RATE_LIMIT'].includes(input.output?.code);
         state = step.epoch >= 5 && !awaitsOriginal ? 'failed' : 'queued';
         due = input.retryAt === undefined ? at + 10_000 : instant(input.retryAt, 'retryAt');
@@ -891,6 +936,13 @@ export function createBotCore({
       const payload = input.output === undefined || input.output === null ? step.output : json(object(input.output, 'step output'));
       run('UPDATE steps SET state = ?, due_at = ?, lease_until = NULL, output = ?, outcome_digest = ? WHERE id = ?',
         state, due, payload, digest, step.id);
+      const news = input.output?.newsBrief;
+      if (step.kind === 'discover' && news && parse(task.commitments).some(g => g.id === NEWS_BRIEF_GOAL && g.outcome === 'result')) {
+        if (!isNewsBrief(news)) fail(422, 'NEWS_BRIEF_INVALID', '图文成果需要正文、来源、配图及匹配的摘要。');
+        const known = get("SELECT data FROM events WHERE task_id = ? AND type = 'news.brief_prepared' LIMIT 1", task.id);
+        if (known && parse(known.data).digest !== news.digest) fail(409, 'NEWS_BRIEF_CHANGED', '同次任务已记录不同图文。');
+        if (!known) pushEvent(ctx, 'news.brief_prepared', { stepId: step.id, digest: news.digest }, task, task.mandate_id, at);
+      }
       pushEvent(ctx, 'worker.reported', { stepId: step.id, kind: step.kind, epoch: step.epoch, state, outputDigest: payload === null ? null : hash(parse(payload)) },
         task, task.mandate_id, at);
       projectTask(task, ctx);
@@ -1266,8 +1318,7 @@ export function createBotCore({
           const scheduledFor = mandate.next_run_at;
           const skipped = Math.floor((at - scheduledFor) / interval);
           const actualOccurrence = scheduledFor + skipped * interval;
-          const input = { title: config.objective, input: { trigger: 'schedule', scheduledFor: actualOccurrence, missedOccurrences: skipped } };
-          const task = acceptTask(input, mandate, `schedule:${actualOccurrence}`, ctx, at);
+          const task = acceptOccurrence(mandate, actualOccurrence, skipped, ctx, at);
           tasks.push(taskView(task));
           run('UPDATE mandates SET next_run_at = ? WHERE id = ?', actualOccurrence + interval, mandate.id);
         }
@@ -1370,7 +1421,7 @@ export function createBotCore({
   const { restoreEffectEntry, effectView, budgetView, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
   return {
     close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate,
-    ingestEvent, tick, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
+    ingestEvent, tick, runToday, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
     claim, heartbeat, checkpoint, report, recordException, listNotifications, ackNotification,
     restoreJournal, completeRecovery, ...effectApi,
   };

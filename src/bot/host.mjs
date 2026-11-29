@@ -7,11 +7,12 @@ import { createBotCore } from "./core.mjs";
 import { createBotOperations, createDevConnector, loadOperationsCatalog } from "./operations.mjs";
 import { createBotBrowserService } from "./browser-service.mjs";
 import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability, inspectNative, readTaskIllustrations } from "./admin.mjs";
-import { quickTaskClaims } from "./quick-task.mjs";
+import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
+import { createNewsFactReader, deliveredNewsUrls } from "./news-sources.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
 import { createMeter } from "./meter.mjs";
-import { createDaemon, createNotificationDelivery, registrationFromFeeds } from "./daemon.mjs";
+import { createDaemon, createNotificationDelivery, registrationFromFeeds, approveSourceCandidate } from "./daemon.mjs";
 import { openIntentJournal, privateDirectory, putRecord, readRecord } from "./files.mjs";
 import { createBotHttp } from "./http.mjs";
 import { createPengManagerApplication } from "../application.mjs";
@@ -76,7 +77,12 @@ export async function createBotHost({ env = process.env, settings = loadSettings
       geoFetch: meter.fetch, contentModel: new ContentDirectorModel({ deepSeek: client }), finalContentBackup: null, logger });
     const sources = createSources({ dataDir, core, ctx: sys, sources: settings.sources, mode });
     const dev = real && settings.dev ? createDevConnector({ ...settings.dev, mode, apiKey: env.BOT_DEV_API_KEY }) : null;
-    const operations = createBotOperations({ nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
+    const readNewsFacts = createNewsFactReader({ directory: privateDirectory(join(dataDir, "news-sources")), mode,
+      matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered,
+      register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
+      resolveClaims: ids => operations.native.resolveClaims(ids),
+      usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });
+    const operations = createBotOperations({ readNewsFacts, nativeApp: app, mode, catalog, dev, sourceInbox: sources.inbox,
       illustrationInbox: privateDirectory(join(dataDir, "illustrations")), modelReady: Boolean(apiKey && meter.ready),
       geoDeploymentProfile: settings.geoProfile, geoConfigured: Boolean(apiKey && meter.ready), registerCandidate: registrationFromFeeds({ sources, app, approval }), perRequestMetering: true });
     checkGeo = ({ provider, queryIds, currency }) => {

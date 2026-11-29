@@ -130,6 +130,23 @@ h3 { font-size: .98rem; }
 .loading-line { width: min(95%, 34rem); height: 1.5rem; border-radius: 6px; background: var(--wash); }
 .loading-line:first-child { width: min(50%, 18rem); height: 2.3rem; }
 
+.news-brief { width: min(100%, 47rem); margin-inline: auto; overflow-wrap: anywhere; }
+.news-brief header { padding-block: .5rem 1.1rem; }
+.news-brief h3 { font-size: clamp(1.55rem, 3vw, 2.15rem); line-height: 1.34; margin: .35rem 0 .65rem; }
+.news-brief header > time, .news-brief footer time { color: #505b4a; font-size: .8rem; }
+.news-brief .brief-intro { font-size: 1.05rem; line-height: 1.7; }
+.news-brief figure { margin: .35rem 0 1.5rem; padding: 1rem; border-radius: .65rem; background: #edf1e6; }
+.news-brief figcaption, .news-brief h4 { font-size: 1.05rem; font-weight: 700; margin: 0 0 .45rem; }
+.news-brief .figure-description { font-size: .84rem; color: #505b4a; margin: 0; }
+.news-brief figure ul { list-style: none; padding: 0; margin: .7rem 0 0; }
+.news-brief figure li { display: grid; grid-template-columns: minmax(4rem, 1fr) minmax(2.5rem, 2fr) auto; align-items: center; gap: .65rem; margin-top: .4rem; }
+.news-brief meter { width: 100%; height: 1rem; }
+.news-brief section { margin-block: 0 1.35rem; }
+.news-brief .brief-text { white-space: pre-line; line-height: 1.8; margin: 0 0 .3rem; }
+.news-brief footer { border-top: 1px solid #dbded0; padding-top: .8rem; }
+.news-brief footer ol { padding-inline-start: 1.5rem; margin: .3rem 0; }
+.news-brief footer time { display: inline-block; margin-inline-start: .55rem; }
+
 @media (max-width: 760px) {
   .top-inner, .nav-inner, #workspace { width: calc(100% - 40px); }
   .columns { grid-template-columns: minmax(0, 1fr); }
