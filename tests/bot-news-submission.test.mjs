@@ -1,0 +1,120 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { verify } from 'node:crypto';
+import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createNewsSubmission } from '../src/bot/news-submission.mjs';
+import { buildNewsBrief } from '../src/bot/news-brief.mjs';
+import { createBotCore } from '../src/bot/core.mjs';
+import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
+import { hashObject, hashText } from '../src/domain/hash.mjs';
+
+const issueTime = Date.parse('2026-11-29T03:00:00Z'), origin = 'https://publisher.example.com';
+const owner = {role:'owner',workspaceId:'single',projectId:'test',actorId:'owner'};
+const worker = {...owner,role:'worker',actorId:'worker'};
+const objective = '每天写一篇 AI BOT 最新资讯，配图后发布';
+const fact = { claimId:'C-official-fixture',state:'approved', sourceDigest:hashText('source'), project:'example/agent',version:'v1',
+  sourceUrl:'https://github.com/example/agent/releases/tag/v1',publishedAt:new Date(issueTime).toISOString() };
+const excerpt = 'A disconnected job can now resume from its previous cursor.';
+fact.reviewedSource = {claimId:fact.claimId,registeredClaimUrl:fact.sourceUrl,excerpt,sha256:hashText(excerpt),claimSourceReview:{hash:hashText('review')}};
+const copy = {title:'中断的任务可以继续了',intro:'恢复动作现在能够沿用上一次留下的处理进度。',
+  sections:[{claimId:fact.claimId,heading:'断线后继续处理',body:'本次发行记录说明任务可以从断线前的进度继续。部署时可选择一项测试任务，中断连接后核对恢复位置。',points:[excerpt]}]};
+const brief = buildNewsBrief({facts:[fact],now:issueTime,copy});
+const snapshotHash = hashText('signed station snapshot');
+const url = origin+'/articles/fixture';
+const article = '<article class="reading-page" data-public-release="REL-one" data-snapshot-hash="'+snapshotHash+
+  '" data-news-brief-hash="'+hashObject(brief)+'"><h1>'+brief.title+'</h1></article>';
+
+test('a signed submission uses one durable identity and envelope, the exact station receipt and independent anonymous HTML', async t => {
+  const directory = mkdtempSync(join(realpathSync(tmpdir()),'bot-publisher-test-'));
+  t.after(()=>rmSync(directory,{recursive:true,force:true}));
+  let now=issueTime, phase='processing', grant, postCount=0, reads=0, sealed, editorCalls=0;
+  let currentPage=article;
+  const send = async (target,body,check) => {
+    if (!body) { assert.equal(target.href,url); reads++; return {status:200,type:'text/html',body:currentPage}; }
+    await check();
+    assert.equal(target.href,origin+'/api/editorial/inbox/briefs');
+    const submission = JSON.parse(body);
+    const {signature,...payload} = submission;
+    assert.ok(verify(null,Buffer.from(hashObject(payload)),grant.publicKey,Buffer.from(signature,'base64url')));
+    if (sealed) assert.equal(body,sealed);
+    sealed=body;
+    postCount++;
+    const receipt = {schema:'pengmanager.news-receipt/v1',state:phase,mandateId:submission.mandateId,taskId:submission.taskId,
+      briefHash:hashObject(submission.brief),cost:phase==='public_verified'
+        ? {currency:'CNY',state:'settled',actualMinor:7,receiptRef:hashText('real-shaped site cost receipt')}
+        : {currency:'CNY',state:'pending'},url,releaseId:'REL-one',snapshotHash};
+    return {status:200,type:'application/json',body:JSON.stringify(receipt)};
+  };
+  const open = () => createNewsSubmission({directory,origin,send,clock:()=>now});
+  let site=open();
+  const core=createBotCore({clock:()=>now,readNewsPublication:(...args)=>site.readVerified(...args),readNewsOrder:(...args)=>site.readOrder(...args)});
+  t.after(core.close);
+  const {mandateId,taskId}=core.createQuickTask({objective,requestId:'signed-news-issue'},owner);
+  const operations=()=>createBotOperations({clock:()=>now,mode:'fixture',newsSite:site,readNewsFacts:async()=>[fact],
+    native:{mode:'fixture',composeNewsNotes:async()=>{editorCalls++;return {value:copy};}}});
+  async function work() {
+    const step=core.claim({taskId},worker);
+    assert.ok(step);
+    await runBotStep(core,operations(),step,worker);
+    return core.getTask(taskId,owner);
+  }
+  assert.equal((await work()).state,'waiting_input');
+  grant=site.describe(mandateId,true);
+  assert.match(grant.publicKey,/BEGIN PUBLIC KEY/u);
+  assert.match(grant.fingerprint,/^[a-f0-9]{64}$/u);
+  const keyFile=readdirSync(join(directory,'keys'))[0];
+  assert.equal(statSync(join(directory,'keys',keyFile)).mode & 0o777,0o600);
+  const updated=core.configureNewsSite(mandateId,{origin,idempotencyKey:'bind-owned-domain',expectedRevision:1},
+    {origin,fingerprint:grant.fingerprint,reviewLimitMinor:120},owner);
+  assert.equal(updated.revision,2);
+  assert.equal((await work()).steps[0].output.code,'NEWS_SITE_RECEIPT_PENDING');
+  assert.equal(core.outcomes(mandateId,owner).counts.fixturePublicVerified,0);
+  assert.equal(core.getBudget(mandateId,owner).reservedMinor,120);
+  site=open();
+  assert.equal(site.describe(mandateId).fingerprint,grant.fingerprint);
+  now+=31000; phase='public_verified'; currentPage=article.replace('REL-one','REL-wrong');
+  assert.equal((await work()).steps[0].output.code,'NEWS_SITE_READBACK_PENDING');
+  assert.equal(core.outcomes(mandateId,owner).counts.fixturePublicVerified,0);
+  now=core.getTask(taskId,owner).steps[0].dueAt; currentPage=article;
+  const completed=await work();
+  assert.equal(completed.state,'succeeded');
+  const outcomes=core.outcomes(mandateId,owner);
+  assert.equal(outcomes.newsPublications[0].url,url);
+  assert.equal(outcomes.newsPublications[0].briefHash,hashObject(brief));
+  assert.equal(outcomes.counts.publicVerified,0);
+  assert.equal(outcomes.counts.fixturePublicVerified,1);
+  assert.equal(outcomes.counts.fulfilled,2);
+  assert.equal(outcomes.budget.spentMinor,7);
+  assert.equal(outcomes.budget.reservedMinor,0);
+  assert.equal(core.listCosts(owner,mandateId).length,1);
+  assert.equal(postCount,3);
+  assert.equal(reads,2);
+  assert.equal(editorCalls,1);
+});
+
+test('absent or expired bindings, changed target scopes and mismatched receipts cannot trigger or satisfy publication', async t=>{
+  const directory=mkdtempSync(join(realpathSync(tmpdir()),'bot-publisher-negative-'));
+  t.after(()=>rmSync(directory,{recursive:true,force:true}));
+  for(const value of ['http://publisher.example.com','https://127.0.0.1','https://publisher.example.com/path']) {
+    assert.throws(()=>createNewsSubmission({directory,origin:value}));
+  }
+  let requests=0, response='{}', now=issueTime;
+  const site=createNewsSubmission({directory,origin,clock:()=>now,send:async()=>{
+    requests++;return {status:200,type:'application/json',body:response};
+  }});
+  const mandate={id:'M-site',objective,state:'active',trustScope:{},expiresAt:issueTime+1000};
+  const task={id:'T-site',title:objective,triggerKey:'schedule:'+issueTime,mandateId:mandate.id,deadlineAt:issueTime+1000,requiredOutcomes:[{outcome:'public'}]};
+  const submit=()=>site.submit({task,mandate,brief,availableMinor:0,assertAuthorized:()=>{}});
+  assert.equal((await submit()).code,'NEWS_PUBLICATION_TARGET_REQUIRED');
+  const key=site.describe(mandate.id,true);
+  mandate.trustScope.newsSite={origin,fingerprint:key.fingerprint,reviewLimitMinor:0};
+  assert.equal((await submit()).code,'NEWS_SITE_RECEIPT_MISMATCH');
+  response=JSON.stringify({schema:'pengmanager.news-receipt/v1',taskId:task.id,mandateId:mandate.id,briefHash:hashObject(brief),
+    state:'public_verified',cost:{state:'settled',currency:'CNY',actualMinor:0,receiptRef:hashText('free')},url:'https://another.example.com/wrong',releaseId:'REL-one',snapshotHash});
+  assert.equal((await submit()).code,'NEWS_SITE_RECEIPT_MISMATCH');
+  now+=2000;
+  assert.equal((await submit()).code,'NEWS_SITE_GRANT_EXPIRED');
+  assert.equal(requests,2);
+});

@@ -311,3 +311,30 @@ test('one-box HTTP acceptance is owner-only and duplicate concurrent submissions
   assert.equal((await send(authorized, { ...body, allowedActions: ['publish'] })).status, 422);
   assert.equal((await send({ ...authorized, Origin: 'https://wrong.example' })).status, 403);
 });
+
+test('binding the owner-configured news site preserves its original budget, requires a revision and can be revoked', async t => {
+  const target = 'https://publisher.example.com';
+  const identity = { origin:target, fingerprint:'a'.repeat(64), publicKey:'fixture public SPKI' };
+  const {core,origin,request,login} = await host(t,{operations:{newsSite:{origin:target,describe:()=>identity}}});
+  const {mandateId} = core.createQuickTask({objective:'每天写一篇 AI BOT 最新资讯，配好图后发布',requestId:'http-news-site'},
+    owner);
+  const api = '/api/bot/v1/mandates/'+mandateId+'/news-site';
+  assert.equal((await request(api)).status,401);
+  const auth=await login();
+  const submit=(body,key,revision) => request(api,{method:'POST',headers:writeHeaders(origin,auth,key,
+    revision==null ? {} : {'If-Match':String(revision)}),body:JSON.stringify(body)});
+  assert.equal((await submit({origin:'https://other.example.com'},'different-origin',1)).status,422);
+  assert.equal((await submit({origin:target,reviewLimitMinor:1001},'exceeds-mandate',1)).status,422);
+  assert.equal((await submit({origin:target},'missing-revision')).status,428);
+  const granted=await submit({origin:target,reviewLimitMinor:98},'sign-single-site',1);
+  assert.equal(granted.status,200);
+  const receipt=await granted.json();
+  assert.deepEqual(receipt.binding,{origin:target,fingerprint:identity.fingerprint,reviewLimitMinor:98});
+  assert.equal(receipt.mandate.budget.limitMinor,1000);
+  assert.equal(receipt.publicKey,identity.publicKey);
+  assert.equal((await submit({origin:target,reviewLimitMinor:98},'sign-single-site',1)).status,200);
+  const read=await request(api,{headers:{Cookie:auth.cookie}});
+  assert.deepEqual((await read.json()).binding,receipt.binding);
+  assert.equal((await submit({origin:null},'revoke-site-scope',receipt.mandate.revision)).status,200);
+  assert.equal(core.getMandate(mandateId,owner).trustScope.newsSite,undefined);
+});

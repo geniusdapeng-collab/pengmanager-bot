@@ -15,7 +15,7 @@ const ASSETS = {
 };
 const BROWSER_EMPTY = Object.freeze({ configured: false, stopped: false, targets: [], leases: [], audit: [] });
 const ID = '([A-Za-z0-9][A-Za-z0-9_.:@-]{0,159})';
-const MANDATE_PATH = new RegExp(`^/mandates/${ID}(?:/(outcomes|revoke|renew|run-today))?$`, 'u');
+const MANDATE_PATH = new RegExp(`^/mandates/${ID}(?:/(outcomes|revoke|renew|run-today|news-site))?$`, 'u');
 const TASK_PATH = new RegExp(`^/tasks/${ID}(?:/(controls|events|decisions|owner-receipts|illustrations|revision-preview))?$`, 'u');
 const BROWSER_LEASE = new RegExp(`^/browser/leases/${ID}/(connect|release)$`, 'u');
 const NOTICE = new RegExp(`^/notifications/${ID}/ack$`, 'u');
@@ -314,6 +314,13 @@ export function createBotHttp({
       return sendJson(response, 200, value);
     }
     if (request.method === 'GET') {
+      if (mandate?.[2] === 'news-site') {
+        const row = core.getMandate(mandate[1], role);
+        if (row.ownerId !== role.actorId) fail(403, 'OWNER_REQUIRED', '仅原委托所有者可查看投稿身份。');
+        const site = operations?.newsSite;
+        return sendJson(response, 200, { configured: Boolean(site), binding: row.trustScope.newsSite ?? null,
+          ...(site ? site.describe(row.id) : {}) });
+      }
       if (path === '/mandates') return sendJson(response, 200, { items: core.listMandates(role) });
       if (path === '/tasks') return sendJson(response, 200, { items: core.listTasks(role) });
       if (path === '/notifications') return sendJson(response, 200, { items: core.listNotifications(role) });
@@ -386,6 +393,26 @@ export function createBotHttp({
     if (mandate?.[2] === 'renew' || mandate && !mandate[2] && request.method === 'PATCH') {
       method(request, 'PATCH', 'POST');
       return sendJson(response, 200, core.renewMandate(mandate[1], input, role));
+    }
+    if (mandate?.[2] === 'news-site') {
+      method(request, 'POST');
+      if (Object.keys(input).some(k => !['origin','reviewLimitMinor','idempotencyKey','expectedRevision','ifMatch'].includes(k))) {
+        fail(422, 'NEWS_SITE_INPUT_SCOPE', '只接受后台配置的投稿站点。');
+      }
+      const row = core.getMandate(mandate[1], role);
+      if (row.ownerId !== role.actorId) fail(403, 'OWNER_REQUIRED', '只有委托所有者可以绑定站点。');
+      const site = operations?.newsSite;
+      if (input.origin !== null && (!site || input.origin !== site.origin)) {
+        fail(422, 'NEWS_SITE_TARGET_UNAVAILABLE', '请先配置站方授权的 HTTPS 官网地址。');
+      }
+      const limit = input.reviewLimitMinor ?? Math.min(200,row.budget.limitMinor);
+      if (input.origin !== null && (row.budget.currency !== 'CNY' || !Number.isSafeInteger(limit) || limit < 0 || limit > 2000 || limit > row.budget.limitMinor)) {
+        fail(422,'NEWS_SITE_BUDGET_SCOPE_CHANGED','单稿审核上限必须在原委托人民币授权额度内。');
+      }
+      const key = input.origin === null ? null : site.describe(row.id,true);
+      const binding = key ? {origin:key.origin,fingerprint:key.fingerprint,reviewLimitMinor:limit} : null;
+      const updated = core.configureNewsSite(row.id, input, binding, role);
+      return sendJson(response, 200, { mandate:updated, binding, ...(key ?? {}) });
     }
     if (mandate?.[2] === 'run-today') {
       method(request, 'POST');

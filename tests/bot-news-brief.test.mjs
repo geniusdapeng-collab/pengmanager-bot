@@ -29,6 +29,10 @@ test('a dated illustrated article binds each section and chart count to the exac
   assert.equal(brief.sections[0].sourceUrl, sourceUrl);
   assert.equal(brief.figure.entries[0].value, 2);
   assert.equal(brief.sources[0].claimId, fact.claimId);
+  assert.equal(brief.sources[0].claimText, fact.text);
+  assert.ok(isNewsBrief(make([{...fact,text:undefined}])));
+  assert.equal(make([{...fact,text:'  '}]),null);
+  assert.equal(make([{...fact,text:'a'.repeat(1350)}]).sources[0].claimText.length,1200);
   assert.equal(brief.sources[0].reviewHash, fact.reviewedSource.claimSourceReview.hash);
   const {digest, ...article} = brief;
   assert.equal(digest, hashObject(article));

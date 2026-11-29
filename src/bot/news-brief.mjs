@@ -46,7 +46,9 @@ export function buildNewsBrief({ facts, now, copy }) {
     if (points.some((point, index) => points.some((other, j) => j !== index && other.includes(point)))) return null;
     byId.delete(fact.claimId);
     const label = fact.project + ' · ' + fact.version;
-    sources.push({ label, url: fact.sourceUrl, publishedAt: fact.publishedAt, claimId: fact.claimId,
+    const claimText = typeof fact.text === 'string' ? fact.text.slice(0,1200) : undefined;
+    if (claimText !== undefined && !claimText.trim()) return null;
+    sources.push({ label, ...(claimText === undefined ? {} : {claimText}), url: fact.sourceUrl, publishedAt: fact.publishedAt, claimId: fact.claimId,
       sourceDigest: fact.sourceDigest, excerptHash: fact.reviewedSource.sha256, reviewHash: fact.reviewedSource.claimSourceReview.hash });
     sections.push({ heading: row.heading.trim(), body: row.body.trim(), sourceUrl: fact.sourceUrl, evidence: points });
     entries.push({ label: fact.project, value: points.length });
@@ -83,6 +85,7 @@ export function isNewsBrief(value) {
   const seen = new Set();
   for (const [i, source] of value.sources.entries()) {
     const section = value.sections[i], entry = value.figure.entries[i];
+    if (source?.claimText !== undefined && (typeof source.claimText !== 'string' || !source.claimText.trim() || source.claimText.length > 1200)) return false;
     if (!source?.claimId || seen.has(source.claimId) || !SHA.test(source.sourceDigest) || !SHA.test(source.excerptHash) ||
         !SHA.test(source.reviewHash) || !source.label || !Number.isFinite(Date.parse(source.publishedAt)) ||
         !/^https:\/\/github\.com\/[a-z0-9._-]+\/[a-z0-9._-]+\/releases\/tag\/[^\s?#]+$/iu.test(source.url) ||

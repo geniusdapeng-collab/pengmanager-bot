@@ -25,6 +25,7 @@ export function deliveryScorecard({ tasks, events, effects, observations, start,
   let undated = 0;
   for (const task of tasks) {
     const commitments = JSON.parse(task.commitments);
+    const news = commitments.some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result');
     if (task.deadline_at == null) { undated += commitments.length; continue; }
     if (task.deadline_at <= start || task.deadline_at > end) continue;
     const delivered = new Map(), reviewed = new Map();
@@ -40,6 +41,9 @@ export function deliveryScorecard({ tasks, events, effects, observations, start,
       }
       if (event.type === 'decision.recorded' || event.type === 'worker.reported' && v.state === 'succeeded' && v.outputDigest) {
         if (!delivered.has('result:')) delivered.set('result:', event);
+      }
+      if (event.type === 'news.site_verified') {
+        delivered.set('news.site_verified', event);
       }
       if (event.type === 'news.brief_prepared') delivered.set(NEWS_BRIEF_GOAL, event);
       if (event.type === 'effect.verified') {
@@ -65,7 +69,10 @@ export function deliveryScorecard({ tasks, events, effects, observations, start,
       if (!delivered.has('prepared:')) delivered.set('prepared:', event);
     }
     for (const goal of commitments) {
-      const receipt = delivered.get(goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result' ? NEWS_BRIEF_GOAL : goal.outcome + ':' + (goal.channelId ?? '') + (goal.day ? ':' + goal.day : ''));
+      let key = goal.outcome + ':' + (goal.channelId ?? '') + (goal.day ? ':' + goal.day : '');
+      if (goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') key = NEWS_BRIEF_GOAL;
+      if (news && goal.outcome === 'public' && (!goal.channelId || goal.channelId === 'official-site')) key = 'news.site_verified';
+      const receipt = delivered.get(key);
       const intervention = touches.filter(t => (!receipt || t.at < receipt.at || t.at === receipt.at && t.seq <= receipt.seq) && (!t.value.channelId || !goal.channelId || t.value.channelId === goal.channelId));
       items.push({ taskId:task.id, goalId:goal.id, channelId:goal.channelId, outcome:goal.outcome, dueAt:task.deadline_at,
         evidenceEventId:receipt?.seq ?? null, achievedAt:receipt?.at ?? null, ownerTouchIds:intervention.map(t=>t.seq),
