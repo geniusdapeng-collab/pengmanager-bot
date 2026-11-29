@@ -2,7 +2,7 @@ import { rewriteGenericProductNames } from '../domain/product-naming.mjs';
 import { hashObject, hashText } from '../domain/hash.mjs';
 import { scanSensitiveText } from '../domain/policy.mjs';
 import { fail } from './core-store.mjs';
-import { privateNewsClaimId } from './news-private-facts.mjs';
+import { privateNewsClaimId } from './news-scoped-facts.mjs';
 import { releaseCandidate } from './news-sources.mjs';
 import { boundedFeedJson } from './sources.mjs';
 

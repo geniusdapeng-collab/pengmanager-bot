@@ -6,7 +6,7 @@ import { fail, hash, modeOf } from './core-store.mjs';
 import { createIllustrationInbox, createNativeBotAdapter } from './operations-native.mjs';
 import { compareGeoRounds, createGeoBotAdapter, normalizeGeoScope } from './operations-geo.mjs';
 import { describeChannelExceptions, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
-import { isPrivateNewsTask } from './news-private-facts.mjs';
+import { isPrivateNewsTask } from './news-scoped-facts.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
 import { buildNewsBrief, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, websiteEditionFor } from './news-brief.mjs';

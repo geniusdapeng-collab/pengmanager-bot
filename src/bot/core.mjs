@@ -10,7 +10,7 @@ import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedRe
 import { createEffectService } from './core-effects.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
-import { isPrivateNewsTask } from './news-private-facts.mjs';
+import { isPrivateNewsTask } from './news-scoped-facts.mjs';
 import { isNewsBrief, isPublicNewsBrief, websiteEditionFor } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';

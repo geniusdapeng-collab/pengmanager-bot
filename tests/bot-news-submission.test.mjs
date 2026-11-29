@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { buildNewsBrief, websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
-import { privateNewsClaimId } from '../src/bot/news-private-facts.mjs';
+import { privateNewsClaimId } from '../src/bot/news-scoped-facts.mjs';
 import { openIntentJournal, privateDirectory } from '../src/bot/files.mjs';
 import { createBotCore } from '../src/bot/core.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';

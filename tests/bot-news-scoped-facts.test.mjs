@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { privateDirectory, putRecord, digest } from '../src/bot/files.mjs';
-import { createPrivateNewsFacts } from '../src/bot/news-private-facts.mjs';
+import { createPrivateNewsFacts } from '../src/bot/news-scoped-facts.mjs';
 import { createNewsFactReader, readPinnedNewsMetadata, releaseCandidate } from '../src/bot/news-sources.mjs';
 import { createAiApproval } from '../src/services/ai-approval.mjs';
 import { TEXT_PRIMARY_MODEL } from '../src/model-routing/registry.mjs';

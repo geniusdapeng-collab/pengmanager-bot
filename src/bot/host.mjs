@@ -11,7 +11,7 @@ import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
 import { createNewsModelBalance, isOfficialNewsModelEndpoint } from "./news-model-balance.mjs";
 import { createNewsSubmission } from "./news-submission.mjs";
 import { createNewsFactReader, deliveredNewsUrls, readPinnedNewsMetadata } from "./news-sources.mjs";
-import { createPrivateNewsFacts } from "./news-private-facts.mjs";
+import { createPrivateNewsFacts } from "./news-scoped-facts.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
 import { createMeter } from "./meter.mjs";
