@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { planWindow } from "../model-routing/budget.mjs";
 import { ModelAdmissionError } from "../model-routing/errors.mjs";
@@ -55,17 +56,30 @@ export async function quotaReservation(quota, { body, isSearch, scene, wireSha25
   return { inputTokens: plan.inputTokens, outputTokens: body.max_tokens, ...(scene ? { scene, wireSha256 } : {}) };
 }
 
+// settleCost only releases a dispatched cost after authoritative non-execution evidence.
+export function isReconciledModelRejection(row, receipts) {
+  return row.state === "released" && Number.isSafeInteger(row.dispatchedAt) && Number.isSafeInteger(row.settledAt) &&
+    row.actualMinor === null && typeof row.evidenceRef === "string" && row.evidenceRef.trim().length > 0 &&
+    lstatSync(join(receipts, row.id + ".json"), { throwIfNoEntry: false }) === undefined;
+}
+
 // Called synchronously inside the currency ledger's write transaction. One in-flight
 // request per group keeps unknown usage fenced through retries and process restarts.
-export function admitProviderQuota(quota, hold, { id, taskId, rowsForTasks }, receipts) {
+export function admitProviderQuota(quota, hold, { id, taskId, rowsForTasks, previousCostId }, receipts) {
   if (!quota.taskIds.includes(taskId)) return undefined;
   if (!hold) deny("The lease has no matching preflight for its task quota.");
   const rows = rowsForTasks(quota.taskIds);
   let calls = 0;
   let tokens = 0;
   const refs = new Set();
+  const linkedAttempts = new Set(rows.map(row => row.previousCostId));
+  linkedAttempts.add(previousCostId);
   for (const row of rows) {
     if (row.id === id || (row.state === "released" && !row.dispatchedAt)) continue;
+    if (linkedAttempts.has(row.id) && isReconciledModelRejection(row, receipts)) {
+      calls += 1; // The request was sent. Its attested non-execution consumed no tokens.
+      continue;
+    }
     if (row.state !== "settled") deny("Reconcile the original pending request before another dispatch.");
     let entry, usage;
     try {
