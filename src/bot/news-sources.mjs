@@ -21,7 +21,10 @@ function selectedProjects(objective = '') {
     if (project) selected.add(project);
     else unsupported = true;
   }
-  const remaining = objective.replace(/https?:\/\/[^\s<>"'`\[\]“”‘’、，。；！？（）)]+/giu, value => {
+  const remaining = objective.replace(/https?:\/\/[^\s<>"'`\[\]“”‘’、，。；！？（）)]+/giu, (value, offset) => {
+    // Publication text grants no network access. Only source URLs constrain the official feed set.
+    const prefix = objective.slice(0, offset);
+    if (/(?:发布|刊登|发表)(?:到|至|在)\s*(?:官网|网站)?\s*$|\bpublish(?: it)? (?:to|on)\s*$/iu.test(prefix)) return ' ';
     try {
       const url = new URL(value.replace(/[.,;!]+$/u, ''));
       const repo = /^\/([\w.-]+\/[\w.-]+)\/?$/u.exec(url.pathname);

@@ -119,3 +119,11 @@ test('signed feed restrictions intersect the catalog and bound claim IDs cannot 
     resolveClaims: () => [{...fact,claimId:'other-id'}], register() {assert.fail('Must not review unbound evidence');}});
   await assert.rejects(obsoleteReader({...request,mandate:{...mandate,trustScope:{claimIds:['other-id']}}}), {code:'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE'});
 });
+
+test('the publication destination in an intent never becomes a source or widens a named source scope', async t => {
+  const r = reader(t);
+  const mandate = { ...scope, objective: '每天写一篇 AI 更新，只参考 https://github.com/langfuse/langfuse，配图后发布到 https://site.example.org' };
+  const [fact] = await r.read({...request, mandate});
+  assert.equal(fact.project, 'langfuse/langfuse');
+  assert.deepEqual(r.calls, ['https://api.github.com/repos/langfuse/langfuse/releases/latest']);
+});
