@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -153,9 +154,10 @@ test("a search order retains its original dispatch fence after reconciliation", 
 
 test("only bounded provider correlation IDs survive a rejected response and cannot resolve its hold", async t => {
   const fixture = setup(t);
+  const transientCredential = randomUUID();
   const response = await fixture.send(() => new Response("private provider error payload", { status: 402, headers: {
-    "x-ds-trace-id": "request-credential", "x-request-id": "req_record123", "set-cookie": "test=private",
-  } }), fixture.core, { Authorization: "Bearer request-credential" });
+    "x-ds-trace-id": transientCredential, "x-request-id": "req_record123", "set-cookie": "test=private",
+  } }), fixture.core, { Authorization: `Bearer ${transientCredential}` });
   assert.equal(response.status, 402);
   const [cost] = fixture.costs();
   assert.equal(cost.state, "unknown");
@@ -164,7 +166,8 @@ test("only bounded provider correlation IDs survive a rejected response and cann
   assert.deepEqual(cost.modelRefusal, { costId: cost.id, recordedAt: cost.modelRefusal.recordedAt,
     httpStatus: 402, traceHeader: "x-request-id", traceId: "req_record123" });
   assert.ok(Number.isSafeInteger(cost.modelRefusal.recordedAt));
-  assert.doesNotMatch(JSON.stringify(cost), /private provider|test=private|request-credential/);
+  assert.doesNotMatch(JSON.stringify(cost), /private provider|test=private/);
+  assert.ok(!JSON.stringify(cost).includes(transientCredential));
   assert.throws(() => fixture.core.settleCost({ costId: cost.id, status: "not_dispatched", authoritative: true }, fixture.system),
     { code: "NON_EXECUTION_EVIDENCE_REQUIRED" });
   assert.equal(fixture.budget().unknownMinor, cost.reservedMinor);
