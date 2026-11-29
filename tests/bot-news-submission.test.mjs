@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { buildNewsBrief, websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
+import { privateNewsClaimId } from '../src/bot/news-private-facts.mjs';
+import { openIntentJournal, privateDirectory } from '../src/bot/files.mjs';
 import { createBotCore } from '../src/bot/core.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
@@ -26,6 +28,96 @@ const snapshotHash = hashText('signed station snapshot');
 const url = origin+'/articles/fixture';
 const article = '<article class="reading-page" data-public-release="REL-one" data-snapshot-hash="'+snapshotHash+
   '" data-news-brief-hash="'+hashObject(brief)+'"><h1>'+brief.title+'</h1></article>';
+
+function privateIssue(scope) {
+  const project = 'anthropics/claude-code';
+  const sourceUrl = 'https://github.com/' + project + '/releases/tag/v1';
+  const { sourceDigest } = identifySourceCandidate({ sourceUrl, text:excerpt, sourceExcerpt:excerpt });
+  const claimId = privateNewsClaimId(scope, sourceDigest);
+  const source = { ...fact, project, sourceUrl, text:excerpt, sourceDigest, claimId, privateSourceScope:scope,
+    reviewedSource:{ ...fact.reviewedSource, claimId, registeredClaimUrl:sourceUrl } };
+  const notes = { ...copy, title:'Claude Code 现在可以继续之前的任务', sections:[{...copy.sections[0], claimId}] };
+  return { source, notes, build:privateSourceScope => buildNewsBrief({ facts:[source], copy:notes, now:issueTime, privateSourceScope }) };
+}
+
+test('a private source is bound to its task and cannot be converted, signed or charged for public submission', async t => {
+  const scope = { mandateId:'mandate-' + 'a'.repeat(40), taskId:'task-' + 'b'.repeat(42) };
+  const { build } = privateIssue(scope);
+  const draft = build(scope);
+  assert.equal(draft.schema, 'pengmanager.private-news-brief/v1');
+  assert.deepEqual(draft.privateSourceScope, scope);
+  assert.deepEqual(draft.sources[0].privateSourceScope, scope);
+  assert.equal(draft.figure.entries[0].label, 'anthropics/claude-code');
+  assert.match(draft.title, /Claude Code/u);
+  assert.equal(build(undefined), null);
+  assert.equal(build({ ...scope, taskId: 'task-' + 'c'.repeat(42) }), null);
+  const { digest, privateSourceScope, ...unbound } = draft;
+  unbound.sources = unbound.sources.map(({ privateSourceScope, ...source }) => source);
+  const withoutMarkers = { ...unbound, digest:hashObject(unbound) };
+  const relabeled = { ...unbound, schema:'pengmanager.news-brief/v1' };
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'private-news-edition-'));
+  t.after(() => rmSync(directory, { recursive:true, force:true }));
+  const site = createNewsSubmission({ directory, origin, clock:()=>issueTime, send:assert.fail });
+  const mandate = { id:scope.mandateId, state:'active', objective,
+    trustScope:{ newsSite:{ ...site.describe(scope.mandateId,true), reviewLimitMinor:50 } } };
+  const task = { id:scope.taskId, mandateId:scope.mandateId, title:objective,
+    requiredOutcomes:[{outcome:'public'}], triggerKey:'quick-task:initial' };
+  for (const item of [draft, withoutMarkers, { ...relabeled, digest:hashObject(relabeled) }]) {
+    assert.equal(websiteEditionFor(item), null);
+    const result = await site.submit({ mandate, task, brief:item, availableMinor:50,
+      assertAuthorized:assert.fail, reserve:assert.fail });
+    assert.equal(result.code, 'NEWS_SITE_SCOPE_CHANGED');
+    assert.equal(site.readOrder(mandate.id,task.id), null);
+  }
+});
+
+test('a restarted private task restores its original scoped approval and keeps official names', async t => {
+  let now = issueTime, scanCount = 0, restoreCount = 0, composeCount = 0, reviewCount = 0;
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'private-news-resume-'));
+  const journal = openIntentJournal(privateDirectory(join(directory,'journal')), { primaryDirectory:directory, requireSeparateVolume:false });
+  const config = { mode:'real', dbPath:join(directory,'bot.sqlite'), clock:() => now, journal };
+  let core = createBotCore(config);
+  t.after(() => { core.close(); rmSync(directory,{ recursive:true, force:true }); });
+  const internal = '每天写一篇 AI BOT 最新资讯，配图，仅供内部使用。';
+  const { taskId, mandateId } = core.createQuickTask({ objective:internal, requestId:'private-issue-restart' }, owner);
+  const scope = { mandateId, taskId };
+  const { source, notes } = privateIssue(scope);
+  const readNewsFacts = async () => { scanCount++; return [source]; };
+  readNewsFacts.resolvePrivate = async input => {
+    restoreCount++;
+    assert.equal(input.task.id, taskId);
+    assert.equal(input.mandate.id, mandateId);
+    assert.equal(input.source.reviewHash, source.reviewedSource.claimSourceReview.hash);
+    return source;
+  };
+  const operations = createBotOperations({ mode:'real', clock:()=>now, modelReady:true, perRequestMetering:true, readNewsFacts,
+    native:{ mode:'real', resolveClaims:assert.fail, composeNewsNotes() { composeCount++; return { value:notes }; },
+      readNewsCopyReviewSources({facts}) {
+        if (!restoreCount) throw Object.assign(new Error('temporary source readback unavailable'), { code:'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE' });
+        return facts.map(row => ({...row, releaseBodyHash:hashText(excerpt)}));
+      },
+      reviewNewsNotes() { reviewCount++; return {value:notes}; } } });
+  const work = async () => {
+    await runBotStep(core, operations, core.claim({taskId},worker),worker);
+    return core.getTask(taskId,owner);
+  };
+  const pending = await work();
+  assert.equal(pending.steps[0].output.code, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE');
+  assert.deepEqual(pending.steps[0].output.newsDraft.privateSourceScope, scope);
+  core.close();
+  core = createBotCore(config);
+  now = pending.steps[0].dueAt;
+  const completed = await work();
+  assert.equal(completed.state, 'succeeded');
+  const result = completed.steps[0].output.newsBrief;
+  assert.match(result.title, /Claude Code/u);
+  assert.equal(result.figure.entries[0].label, 'anthropics/claude-code');
+  assert.deepEqual([scanCount,restoreCount,composeCount,reviewCount], [1,1,1,1]);
+  const other = core.createQuickTask({objective:internal, requestId:'other-private-scope'},owner);
+  const lease = core.claim({taskId:other.taskId},worker);
+  assert.throws(() => core.report({id:lease.id,epoch:lease.epoch,status:'succeeded',output:{newsBrief:result}},worker),
+    { code:'NEWS_BRIEF_INVALID' });
+});
 
 test('a signed submission uses one durable identity and envelope, the exact station receipt and independent anonymous HTML', async t => {
   const directory = mkdtempSync(join(realpathSync(tmpdir()),'bot-publisher-test-'));

@@ -10,7 +10,8 @@ import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability
 import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
 import { createNewsModelBalance, isOfficialNewsModelEndpoint } from "./news-model-balance.mjs";
 import { createNewsSubmission } from "./news-submission.mjs";
-import { createNewsFactReader, deliveredNewsUrls } from "./news-sources.mjs";
+import { createNewsFactReader, deliveredNewsUrls, readPinnedNewsMetadata } from "./news-sources.mjs";
+import { createPrivateNewsFacts } from "./news-private-facts.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
 import { createMeter } from "./meter.mjs";
@@ -85,6 +86,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
     const dev = real && settings.dev ? createDevConnector({ ...settings.dev, mode, apiKey: env.BOT_DEV_API_KEY }) : null;
     const readNewsFacts = createNewsFactReader({ directory: privateDirectory(join(dataDir, "news-sources")), mode,
       matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered,
+      privateFacts: createPrivateNewsFacts({ directory: privateDirectory(join(dataDir, "news-private-facts")), approval, readMetadata: readPinnedNewsMetadata }),
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
       resolveClaims: ids => operations.native.resolveClaims(ids),
       usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });
