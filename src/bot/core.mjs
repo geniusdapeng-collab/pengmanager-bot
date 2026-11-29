@@ -10,7 +10,8 @@ import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedRe
 import { createEffectService } from './core-effects.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
-import { isNewsBrief, websiteEditionFor } from './news-brief.mjs';
+import { isPrivateNewsTask } from './news-scoped-facts.mjs';
+import { isNewsBrief, isPublicNewsBrief, websiteEditionFor } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -979,13 +980,18 @@ export function createBotCore({
         state, due, payload, digest, step.id);
       const news = input.output?.newsBrief;
       if (step.kind === 'discover' && news && parse(task.commitments).some(g => g.id === NEWS_BRIEF_GOAL && g.outcome === 'result')) {
+        if (news.privateSourceScope !== undefined && (news.privateSourceScope?.taskId !== task.id ||
+            news.privateSourceScope?.mandateId !== task.mandate_id ||
+            !isPrivateNewsTask(mandateView(mandateRow(task.mandate_id,ctx)), taskView(task)))) {
+          fail(422, 'NEWS_BRIEF_INVALID', '私有事实只可用于其原始内部简报任务。');
+        }
         if (!isNewsBrief(news)) fail(422, 'NEWS_BRIEF_INVALID', '图文成果需要正文、来源、配图及匹配的摘要。');
         const known = get("SELECT data FROM events WHERE task_id = ? AND type = 'news.brief_prepared' LIMIT 1", task.id);
         if (known && parse(known.data).digest !== news.digest) fail(409, 'NEWS_BRIEF_CHANGED', '同次任务已记录不同图文。');
         if (!known) pushEvent(ctx, 'news.brief_prepared', { stepId: step.id, digest: news.digest }, task, task.mandate_id, at);
       }
       const edition = input.output?.publicationEdition ?? news;
-      if (input.output?.publicationEdition && (!isNewsBrief(edition) || !isNewsBrief(news) ||
+      if (input.output?.publicationEdition && (!isPublicNewsBrief(edition) || !isPublicNewsBrief(news) ||
           edition.originalDigest !== news.digest || (websiteEditionFor(news)?.digest !== edition.digest &&
           readNewsOrder?.(task.mandate_id,task.id)?.briefHash !== hash(edition)))) {
         fail(409,'NEWS_SITE_EDITION_MISMATCH','公开版须保留私稿来源和可复核的命名修订。');
@@ -995,7 +1001,7 @@ export function createBotCore({
         const mandate = mandateRow(task.mandate_id,ctx);
         const binding = parse(mandate.config).trustScope.newsSite;
         const original = readNewsPublication?.(mandate.id,task.id);
-        if (step.kind !== 'discover' || state !== 'succeeded' || !isNewsBrief(news) || !original ||
+        if (step.kind !== 'discover' || state !== 'succeeded' || !isPublicNewsBrief(news) || !isPublicNewsBrief(edition) || !original ||
             !binding || binding.fingerprint !== publication.fingerprint || binding.origin !== publication.origin ||
             publication.digest !== edition.digest || publication.briefHash !== hash(edition) || publication.state !== 'public_verified' ||
             hash(original) !== hash(publication) || !parse(task.commitments).some(g => g.outcome === 'public' && (!g.channelId || g.channelId === 'official-site'))) {

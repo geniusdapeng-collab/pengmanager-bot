@@ -3,6 +3,7 @@ import {
 } from './core-store.mjs';
 import { capabilityBinding, capabilityKey, dayBoundary } from './core-plans.mjs';
 import { budgetWindow, createGeoFunding } from './core-geo.mjs';
+import { isPublicNewsBrief } from './news-brief.mjs';
 
 const WORK = ['worker', 'reviewer', 'connector', 'system'];
 const READ = ['owner', ...WORK, 'reader'];
@@ -644,9 +645,10 @@ export function createEffectService({
     const grant = parse(mandate.config).trustScope.newsSite;
     const order = readNewsOrder?.(mandate.id,task.id);
     const output = parse(step.output ?? '{}');
+    const edition = output.publicationEdition ?? output.newsBrief;
     return step.kind === 'discover' && grant && order && reference === order.hash && order.origin === grant.origin &&
-      amount === order.limitMinor && amount <= grant.reviewLimitMinor &&
-      order.digest === (output.publicationEdition ?? output.newsBrief)?.digest;
+      amount === order.limitMinor && amount <= grant.reviewLimitMinor && isPublicNewsBrief(output.newsBrief) &&
+      isPublicNewsBrief(edition) && order.digest === edition.digest;
   }
 
   function reserveCost(input, auth, admitProvider, canRetryModelCost) {

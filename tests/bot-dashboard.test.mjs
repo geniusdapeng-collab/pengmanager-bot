@@ -35,6 +35,9 @@ test("news brief requires attributable sections, a usable figure and absolute so
     sources: [{ label: "发布说明", url, publishedAt: "2026-11-28T06:00:00Z" }],
     figure: { caption: "各项目更新要点数", alt: "项目 A 有 2 项", entries: [{ label: "项目 A", value: 2 }] } };
   assert.equal(readableNewsBrief(brief), true);
+  const internal = { ...brief, schema: "pengmanager.private-news-brief/v1" };
+  assert.equal(readableNewsBrief(internal), false);
+  assert.equal(readableNewsBrief({ ...internal, privateSourceScope: { taskId: "task-example", mandateId: "mandate-example" } }), true);
   for (const invalid of [null, {}, { ...brief, schema: "future-schema" }, { ...brief, issuedAt: "unknown" },
     { ...brief, sections: [] }, { ...brief, sources: [] }, { ...brief, figure: { ...brief.figure, entries: [] } },
     { ...brief, figure: { ...brief.figure, entries: [{ label: "项目 A", value: -1 }] } },

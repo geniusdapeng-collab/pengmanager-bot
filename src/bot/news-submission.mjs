@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { hashObject } from '../domain/hash.mjs';
 import { DAY, fail } from './core-store.mjs';
 import { digest, privateDirectory, putRecord, readRecord } from './files.mjs';
-import { isNewsBrief } from './news-brief.mjs';
+import { isPublicNewsBrief } from './news-brief.mjs';
 
 const HEX = /^[a-f0-9]{64}$/u;
 const RELEASE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/u;
@@ -104,7 +104,7 @@ export function createNewsSubmission({ directory, origin: setting, send = exchan
       return waiting('NEWS_PUBLICATION_TARGET_REQUIRED');
     }
     const now = clock();
-    if (!isNewsBrief(brief) || !task.requiredOutcomes.some(g => g.outcome === 'public' && (!g.channelId || g.channelId === 'official-site')) ||
+    if (!isPublicNewsBrief(brief) || !task.requiredOutcomes.some(g => g.outcome === 'public' && (!g.channelId || g.channelId === 'official-site')) ||
         mandate.state !== 'active' || task.mandateId !== mandate.id || task.title !== mandate.objective ||
         !(task.triggerKey === 'quick-task:initial' || /^schedule:\d+$/u.test(task.triggerKey))) return waiting('NEWS_SITE_SCOPE_CHANGED');
     const file = nameOf(mandate.id,task.id);

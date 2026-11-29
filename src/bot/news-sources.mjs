@@ -79,6 +79,35 @@ export function releaseCandidate(project, release, now) {
     sourceExcerpt: `${header}\n\n${body}`, text: (header + '\n' + statements.join('\n')).slice(0, 1200) };
 }
 
+// First-generation task snapshots contain the normalized timestamp and excerpt, but not
+// the publisher's original REST fields. Pin an exact-tag read before reviewing private use.
+export async function readPinnedNewsMetadata(candidate, now, fetchImpl = fetch) {
+  const { project, version } = candidate;
+  if (!PROJECTS.includes(project) || !TAG.test(version)) fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '发行标签无效。');
+  const endpoint = 'https://api.github.com/repos/' + project + '/releases/tags/' + encodeURIComponent(version);
+  let release;
+  try {
+    const response = await fetchImpl(endpoint, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PengManager-BOT' },
+      credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error('Release metadata returned HTTP ' + response.status);
+    }
+    release = await boundedFeedJson(response);
+  } catch {
+    fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法回读官方标签的原始发行信息。');
+  }
+  const exact = releaseCandidate(project, release, now);
+  if (!exact || exact.publishedAt !== candidate.publishedAt || exact.sourceUrl !== candidate.sourceUrl ||
+      identifySourceCandidate(exact).sourceDigest !== identifySourceCandidate(candidate).sourceDigest ||
+      !Number.isSafeInteger(release.id) || release.id < 1 ||
+      release.url !== 'https://api.github.com/repos/' + project + '/releases/' + release.id) {
+    fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '官方标签、发布时间或说明已与冻结材料不同。');
+  }
+  const { id, url, html_url, tag_name, published_at, draft, prerelease } = release;
+  return { endpoint, id, url, html_url, tag_name, published_at, draft, prerelease };
+}
+
 export function deliveredNewsUrls(core, ctx, mandate, task, now) {
   const urls = new Set();
   for (const previous of core.listTasks({ mandateId: mandate.id }, ctx)) {
@@ -91,7 +120,7 @@ export function deliveredNewsUrls(core, ctx, mandate, task, now) {
 }
 
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
-  register, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
+  register, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
   const cache = new Map();
   function pollRelease(project, at) {
     const cached = cache.get(project);
@@ -130,7 +159,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     return putRecord(directory, key, { mandateId: mandate.id, taskId: task.id, candidates });
   }
 
-  return async ({ mandate, task, runReview }) => {
+  const read = async ({ mandate, task, runReview }) => {
     const scope = mandate.trustScope;
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
         !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
@@ -160,13 +189,24 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
       }
       projects = projects.filter(project => matchedProjects.has(project));
     }
+    const privateDraft = mandate.workMode === 'draft_only';
+    if (privateDraft && !privateFacts) unavailable();
     const { candidates } = await select(task, mandate, projects, clock());
     const facts = [];
     for (const c of candidates.filter(c => projects.includes(c.project) && isFresh(c.publishedAt, clock()))) {
       const identity = identifySourceCandidate(c);
       if (allowedIds.size && !allowedIds.has(identity.id)) continue;
       let approved;
-      try { approved = await register(c, runReview); }
+      try {
+        if (privateDraft && !allowedIds.size) {
+          const fact = await privateFacts.review({ mandate, task, candidate: c, runReview });
+          if (fact) facts.push(fact);
+          continue;
+        }
+        // Signed claim IDs name existing public records. Reading a previously approved
+        // row for an internal task requires no promotion or new public approval.
+        approved = privateDraft ? { claimId: identity.id, sourceDigest: identity.sourceDigest } : await register(c, runReview);
+      }
       catch (error) {
         if (['AI_APPROVAL_NEEDS_EVIDENCE','AI_APPROVAL_REJECTED'].includes(error.code)) continue;
         throw error;
@@ -182,4 +222,9 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     if (allowedIds.size && !facts.length) unavailable();
     return facts;
   };
+  read.resolvePrivate = async request => {
+    if (mode !== 'real' || !privateFacts || !matchesContract(request.mandate)) return null;
+    return privateFacts.resolve(request);
+  };
+  return read;
 }
