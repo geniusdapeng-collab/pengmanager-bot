@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createBotCore } from "../src/bot/core.mjs";
-import { openIntentJournal, privateDirectory } from "../src/bot/files.mjs";
+import { openIntentJournal, privateDirectory, putRecord } from "../src/bot/files.mjs";
 import { createMeter } from "../src/bot/meter.mjs";
 
 function setup(t, { search = false, maxCalls } = {}) {
@@ -60,7 +60,7 @@ function setup(t, { search = false, maxCalls } = {}) {
     assert.equal(lease.id, previous.id);
     assert.ok(lease.epoch > previous.epoch);
   }
-  return { get core() { return core; }, system, costs, budget, refused, release, send, reportAndResumeAfter, calls: () => calls };
+  return { get core() { return core; }, dataDir, system, costs, budget, refused, release, send, reportAndResumeAfter, calls: () => calls };
 }
 
 function success() {
@@ -174,4 +174,14 @@ test("invalid or absent provider trace headers leave only the bounded refusal me
   const fixture = setup(t);
   const cost = await fixture.refused({ "x-request-id": "abc/credential=fixture", "x-ds-trace-id": "a".repeat(200) });
   assert.deepEqual(Object.keys(cost.modelRefusal).sort(), ["costId", "httpStatus", "recordedAt"]);
+});
+
+test("an unreadable receipt value cannot be mistaken for a missing response file", async t => {
+  const fixture = setup(t);
+  const cost = await fixture.refused();
+  fixture.release(cost);
+  putRecord(join(fixture.dataDir, "provider-receipts"), cost.id, null);
+  await assert.rejects(fixture.send(success), { code: "COST_NOT_RESERVED" });
+  assert.equal(fixture.costs().length, 1);
+  assert.equal(fixture.calls(), 1);
 });

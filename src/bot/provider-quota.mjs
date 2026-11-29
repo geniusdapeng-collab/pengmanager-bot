@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { planWindow } from "../model-routing/budget.mjs";
 import { ModelAdmissionError } from "../model-routing/errors.mjs";
@@ -59,7 +60,7 @@ export async function quotaReservation(quota, { body, isSearch, scene, wireSha25
 export function isReconciledModelRejection(row, receipts) {
   return row.state === "released" && Number.isSafeInteger(row.dispatchedAt) && Number.isSafeInteger(row.settledAt) &&
     row.actualMinor === null && typeof row.evidenceRef === "string" && row.evidenceRef.trim().length > 0 &&
-    readRecord(join(receipts, row.id + ".json")) === null;
+    lstatSync(join(receipts, row.id + ".json"), { throwIfNoEntry: false }) === undefined;
 }
 
 // Called synchronously inside the currency ledger's write transaction. One in-flight
