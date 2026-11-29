@@ -1444,10 +1444,9 @@ export class ContentDirectorService {
           ...ctx,
           idempotencyKey: hashObject({ jobId: id, visualId: visual.id, action: "upload" }).slice(0, 64),
         };
-        // Older uploads included the visual ID in their stored request fingerprint.
-        // Keep that exact name only when resuming the same committed operation.
-        const oldName = `${visual.id}.png`;
-        const name = this.mediaAssets.recordedUploadName?.(uploadCtx) === oldName ? oldName : `图表-${index + 1}.png`;
+        // The upload fingerprint includes its display name. A retry must retain
+        // the recorded name, including after an upgrade or a change in ordering.
+        const name = this.mediaAssets.recordedUploadName?.(uploadCtx) ?? `图表-${index + 1}.png`;
         const asset = await this.mediaAssets.upload(Readable.from([bytes]), {
           contentType: "image/png",
           contentLength: bytes.length,

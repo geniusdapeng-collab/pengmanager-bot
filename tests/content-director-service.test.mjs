@@ -215,23 +215,26 @@ test("AI-mode visual materialization uses source authorization and its independe
   assert.equal(calls.find(row => row.kind === "editorial.media").evidence.rightsEvidence, note);
 });
 
-test("an approved visual resumes an upload persisted under its former display name", async t => {
-  const f = await fixture(t);
-  const job = await createVisualFixtureJob(t, f.director, "00000000000000000001");
-  const frozen = await f.director.processJob(job.id);
-  const approved = await f.director.approveJob(job.id, { reviewed:true, contentHash:frozen.result.contentHash }, { ...context(), ifMatch:frozen.etag });
-  const visual = approved.result.visuals[0], png = visual.artifacts.find(item => item.mime === "image/png");
-  const bytes = (await f.director.readArtifact(job.id, png.name)).bytes;
-  const ctx = { ...context(), ifMatch:approved.etag };
-  const uploadCtx = { ...ctx, idempotencyKey:hashObject({ jobId:job.id, visualId:visual.id, action:"upload" }) };
-  const prior = await f.mediaAssets.upload(Readable.from([bytes]), { contentType:"image/png", contentLength:bytes.length,
-    name:visual.id + ".png", expectedSha256:png.sha256 }, uploadCtx);
-  const result = await f.director.materializeEdition(job.id, { contentHash:approved.result.contentHash, visualRightsConfirmed:true,
-    visualRightsNote:"Owner-generated isolated chart, approved for this edition." }, ctx);
-  assert.equal(result.edition.assetRefs[0].assetId, prior.id);
-  assert.equal(f.mediaAssets.getAsset(prior.id).name, visual.id + ".png");
-  assert.equal(f.mediaAssets.listAssets().items.filter(item => item.sha256 === png.sha256).length, 1);
-});
+for (const priorNaming of ["legacy", "reordered"]) {
+  test(`an approved visual resumes its original upload after ${priorNaming} naming`, async t => {
+    const f = await fixture(t);
+    const job = await createVisualFixtureJob(t, f.director, "00000000000000000001");
+    const frozen = await f.director.processJob(job.id);
+    const approved = await f.director.approveJob(job.id, { reviewed:true, contentHash:frozen.result.contentHash }, { ...context(), ifMatch:frozen.etag });
+    const visual = approved.result.visuals[0], png = visual.artifacts.find(item => item.mime === "image/png");
+    const bytes = (await f.director.readArtifact(job.id, png.name)).bytes;
+    const ctx = { ...context(), ifMatch:approved.etag };
+    const uploadCtx = { ...ctx, idempotencyKey:hashObject({ jobId:job.id, visualId:visual.id, action:"upload" }) };
+    const priorName = priorNaming === "legacy" ? visual.id + ".png" : "图表-2.png";
+    const prior = await f.mediaAssets.upload(Readable.from([bytes]), { contentType:"image/png", contentLength:bytes.length,
+      name:priorName, expectedSha256:png.sha256 }, uploadCtx);
+    const result = await f.director.materializeEdition(job.id, { contentHash:approved.result.contentHash, visualRightsConfirmed:true,
+      visualRightsNote:"Owner-generated isolated chart, approved for this edition." }, ctx);
+    assert.equal(result.edition.assetRefs[0].assetId, prior.id);
+    assert.equal(f.mediaAssets.getAsset(prior.id).name, priorName);
+    assert.equal(f.mediaAssets.listAssets().items.filter(item => item.sha256 === png.sha256).length, 1);
+  });
+}
 
 test("articles wait for three reviewed illustrations and a signed on-device scene receipt before materialization", async t => {
   const f = await fixture(t);
