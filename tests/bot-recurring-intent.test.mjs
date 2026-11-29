@@ -45,6 +45,8 @@ test('a legacy daily mandate reuses its scheduled occurrence for early work, inc
   const run = key => core.runToday(m.id, {idempotencyKey:key}, owner);
   const early = run('current-day-early');
   assert.notEqual(early.id, first.id);
+  assert.equal(first.deadlineAt, start + DAY);
+  assert.equal(early.deadlineAt, start + 2 * DAY);
   assert.equal(run('current-day-second').id, early.id);
   const ops = createBotOperations({ mode:'fixture', clock:() => at, native:{ mode:'fixture', resolveClaims:() => [] } });
   await runBotStep(core,ops,core.claim({taskId:early.id},worker),worker);

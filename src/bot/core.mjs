@@ -8,7 +8,7 @@ import {
 } from './core-plans.mjs';
 import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedResponse } from "./draft-continuation.mjs";
 import { createEffectService } from './core-effects.mjs';
-import { NEWS_BRIEF_GOAL, intentOutcomes, quickMandate, quickTaskRequest } from './quick-task.mjs';
+import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
 import { isNewsBrief } from './news-brief.mjs';
 
@@ -437,7 +437,10 @@ export function createBotCore({
     const latestPossible = mandate.expires_at;
     const requested = input.deadlineAt === undefined || input.deadlineAt === null ? null : instant(input.deadlineAt, 'deadlineAt');
     const windowEnd = config.resultWindowMs ? at + config.resultWindowMs : Infinity;
-    const cutoff = Math.min(requested ?? Infinity, latestPossible ?? Infinity, windowEnd);
+    // A previous issue cannot keep polling into the next issue's scheduled window.
+    const nextIssue = triggerKey.startsWith('schedule:') && newsBriefContract(config)
+      ? input.input.scheduledFor + config.schedule.intervalMs : Infinity;
+    const cutoff = Math.min(requested ?? Infinity, latestPossible ?? Infinity, windowEnd, nextIssue);
     const deadlineAt = Number.isFinite(cutoff) ? cutoff : null;
     if (deadlineAt !== null && at >= deadlineAt) fail(422, 'DEADLINE_EXPIRED', 'The task deadline is already due.');
     const payload = { ...object(input.input ?? input.payload ?? {}, 'task payload') };
