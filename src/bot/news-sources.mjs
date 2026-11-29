@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { DAY, WEEK, fail } from './core-store.mjs';
 import { digest, putRecord, readRecord } from './files.mjs';
+import { hashText } from '../domain/hash.mjs';
 import { scanSensitiveText } from '../domain/policy.mjs';
 import { boundedFeedJson, identifySourceCandidate } from './sources.mjs';
 
@@ -79,33 +80,53 @@ export function releaseCandidate(project, release, now) {
     sourceExcerpt: `${header}\n\n${body}`, text: (header + '\n' + statements.join('\n')).slice(0, 1200) };
 }
 
-// First-generation task snapshots contain the normalized timestamp and excerpt, but not
-// the publisher's original REST fields. Pin an exact-tag read before reviewing private use.
-export async function readPinnedNewsMetadata(candidate, now, fetchImpl = fetch) {
-  const { project, version } = candidate;
-  if (!PROJECTS.includes(project) || !TAG.test(version)) fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '发行标签无效。');
-  const endpoint = 'https://api.github.com/repos/' + project + '/releases/tags/' + encodeURIComponent(version);
-  let release;
+// The tag identifies the frozen fact. Only a read of the official latest endpoint
+// can say which release GitHub returned at the time of this observation.
+async function readRelease(endpoint, fetchImpl) {
   try {
     const response = await fetchImpl(endpoint, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PengManager-BOT' },
-      credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10_000) });
+      credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000) });
     if (!response.ok) {
       await response.body?.cancel();
       throw new Error('Release metadata returned HTTP ' + response.status);
     }
-    release = await boundedFeedJson(response);
+    return await boundedFeedJson(response);
   } catch {
-    fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法回读官方标签的原始发行信息。');
+    fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法回读官方发行信息。');
   }
-  const exact = releaseCandidate(project, release, now);
+}
+
+function releaseIdentity(candidate, release, at) {
+  const exact = releaseCandidate(candidate.project, release, at);
   if (!exact || exact.publishedAt !== candidate.publishedAt || exact.sourceUrl !== candidate.sourceUrl ||
       identifySourceCandidate(exact).sourceDigest !== identifySourceCandidate(candidate).sourceDigest ||
       !Number.isSafeInteger(release.id) || release.id < 1 ||
-      release.url !== 'https://api.github.com/repos/' + project + '/releases/' + release.id) {
-    fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '官方标签、发布时间或说明已与冻结材料不同。');
+      release.url !== 'https://api.github.com/repos/' + candidate.project + '/releases/' + release.id) {
+    fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '官方发行身份、发布时间或说明已与冻结材料不同。');
   }
   const { id, url, html_url, tag_name, published_at, draft, prerelease } = release;
-  return { endpoint, id, url, html_url, tag_name, published_at, draft, prerelease };
+  return { id, url, html_url, tag_name, published_at, draft, prerelease };
+}
+
+export async function readPinnedNewsMetadata(candidate, clock = Date.now, fetchImpl = fetch) {
+  const { project, version } = candidate;
+  if (!PROJECTS.includes(project) || !TAG.test(version)) fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '发行标签无效。');
+  const base = 'https://api.github.com/repos/' + project + '/releases/';
+  const endpoint = base + 'tags/' + encodeURIComponent(version);
+  const tag = await readRelease(endpoint, fetchImpl);
+  // A numeric timestamp is the original exact-tag adapter contract. Only the
+  // live clock form requests a newly observed latest-release attestation.
+  const at = typeof clock === 'function' ? clock() : clock;
+  const officialRelease = { endpoint, ...releaseIdentity(candidate, tag, at) };
+  if (typeof clock !== 'function') return officialRelease;
+  const latest = await readRelease(base + 'latest', fetchImpl);
+  const observed = clock();
+  const identity = releaseIdentity(candidate, latest, observed);
+  if (Object.entries(identity).some(([key, value]) => officialRelease[key] !== value) || tag.body !== latest.body) {
+    fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '官方最新稳定版与已核对的标签不是同一份发行说明。');
+  }
+  return { officialRelease, latestStable: { endpoint: base + 'latest', observedAt: new Date(observed).toISOString(),
+    ...identity, releaseBodySha256: hashText(latest.body) } };
 }
 
 export function deliveredNewsUrls(core, ctx, mandate, task, now) {

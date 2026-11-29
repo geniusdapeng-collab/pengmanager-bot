@@ -8,6 +8,7 @@ import { boundedFeedJson } from './sources.mjs';
 
 const PUBLIC_SCHEMA = 'pengmanager.news-brief/v1';
 const PRIVATE_SCHEMA = 'pengmanager.private-news-brief/v1';
+const PRIVATE_COPY_REQUIREMENTS = '逐项对照 objective 明确要求交付的内容，检查每项在正文中是否得到回答，并补齐有原文支持的缺项。原文未说明的所需信息，按委托要求标注待核实并写清缺少什么依据。区分已记录的结果与建议执行的验证。按本次委托选取适用项目，不添加其他委托的栏目。';
 const SHA = /^[a-f0-9]{64}$/u;
 const WEEK = 7 * 86400000;
 const normalized = text => text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -109,7 +110,7 @@ export function buildNewsBrief({ facts, now, copy, privateSourceScope }) {
   return isNewsBrief(result) ? result : null;
 }
 
-export function requestNewsNotes(model, { objective, facts }) {
+export function requestNewsNotes(model, { objective, facts, privateSourceScope }) {
   if (!model?.completeTask) throw new Error('News brief requires a configured editorial model.');
   const sources = facts.map(({ claimId, project, version, publishedAt, reviewedSource }) =>
     ({ claimId, project, version, publishedAt, excerpt: reviewedSource.excerpt.slice(0, 9000) }));
@@ -120,6 +121,7 @@ export function requestNewsNotes(model, { objective, facts }) {
       'Lead with the actual change, not the date or a generic daily newsletter name. Write an original, specific Chinese headline, a one- or two-sentence introduction, and two short paragraphs per source (about 100–230 Chinese characters). Name the affected feature, what changed and who would notice. Label a practical check as a suggestion, with no claim it was run. If the notes give limited detail, keep the conclusion narrow.',
       'Each section must include one to three short, distinct verbatim substrings copied exactly from substantive release-note lines into points. Use one substring per distinct change covered in the section, 6–160 characters each. Avoid links, authors, headings and commit codes. These support the prose and populate the figure; do not cite changes outside those points. Never invent performance numbers, release dates, impact, hidden code behavior or personal testing. An unmeasured performance impact is unknown. Preserve official project names and distinguish optional capabilities from required configuration.',
       'Respect the requested scope (for example, operations, evaluation or developer experience) when selecting noteworthy changes. Acknowledge older source dates as needed; do not present all changes as released today.',
+      ...(privateSourceScope ? [PRIVATE_COPY_REQUIREMENTS] : []),
     ].join(' ') },
     { role: 'user', content: JSON.stringify({ objective, sources }) },
   ] });
@@ -197,6 +199,7 @@ export function requestNewsCopyReview(model, { objective, brief, facts, editoria
       '保留官方项目和功能名称。未测量的性能影响写为未知。可选项或支持项不可写为必须。标题和导语只概括本稿选取的更新。有明确依据才归纳整个版本的重点。建议注明可由谁在什么条件下检查什么，不得写成已验证的结果。以上例子只用于识别语义，不能成为其他发行说明的事实。',
       'Return one JSON object {title,intro,sections:[{claimId,heading,body,points:[string]}]}. Write natural, specific Chinese. Include the original sections in the supplied order. Copy each claimId and its points array verbatim in the same order; these quotes and their counts are frozen. Use complete release context to interpret the quoted changes. Cover only those changes. No new evidence, charts, URLs, Markdown, review comments or extra fields.',
       '标题 4–120 字符，导语 12–750 字符，每个小标题 3–120 字符，每段正文 35–3000 字符。',
+      ...(brief.schema === PRIVATE_SCHEMA ? [PRIVATE_COPY_REQUIREMENTS] : []),
     ].join('\n') },
     { role: 'user', content: JSON.stringify({ objective, title: brief.title, intro: brief.intro, sources, editorialNotes }) },
   ] });
