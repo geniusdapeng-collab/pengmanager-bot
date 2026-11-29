@@ -310,7 +310,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       const now = operations.clock();
       const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
       const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
-        () => operations.native.composeNewsNotes({ objective, facts }), { requestIdentity }));
+        () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope }), { requestIdentity }));
       draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope });
       if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
       step.output = { newsDraft:draft };

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, readNewsCopyReviewSources, requestNewsCopyReview } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, readNewsCopyReviewSources, requestNewsCopyReview, websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { createNativeBotAdapter } from '../src/bot/operations-native.mjs';
+import { createBotCore } from '../src/bot/core.mjs';
+import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { releaseCandidate } from '../src/bot/news-sources.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
 
@@ -42,6 +44,7 @@ test('same native model reviews a legacy draft against the complete exact releas
     assert.equal(request.scene, 'content.repair.copyedit');
     const [system, user] = request.messages;
     for (const term of ['stops type-checking', 'parent directory', '整个版本', '建议']) assert.ok(system.content.includes(term));
+    assert.doesNotMatch(system.content, /逐项对照 objective/u);
     const input = JSON.parse(user.content);
     assert.deepEqual(input, { objective: '写一篇更新简报', title: copy.title, intro: copy.intro, editorialNotes: ['复核影响范围'],
       sources: [{ claimId: fact.claimId, project: fact.project, version: fact.version, publishedAt: fact.publishedAt,
@@ -92,6 +95,39 @@ test('source readback rejects changed releases or incomplete responses before th
     assert.throws(() => requestNewsCopyReview(noModel, { objective: '校对', brief, facts: [altered] }), { code: 'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
   }
   assert.throws(() => requestNewsCopyReview(null, { brief, facts: [original] }), /configured editorial model/u);
+});
+
+test('private copy and independent editing receive the accepted deliverables through the native model adapter', async t => {
+  const objective = '每天关注 AI 工具的官方更新。只参考 https://github.com/openai/openai-agents-python 。为接手示例程序的同事编写内部简报，附出处和数据图。列出适用场景、版本依赖和一个最小验证动作；遇到未知字段写待核实。仅供内部使用。';
+  const { fact, release, copy } = issue({ project:'openai/openai-agents-python' });
+  const scenes = [];
+  const model = { completeTask(request) {
+    const [system, user] = request.messages;
+    assert.equal(JSON.parse(user.content).objective, objective);
+    assert.match(system.content, /逐项对照 objective/u);
+    assert.match(system.content, /按委托要求标注待核实/u);
+    assert.match(system.content, /区分已记录的结果与建议执行的验证/u);
+    scenes.push(request.scene);
+    return { value:copy };
+  } };
+  const native = createNativeBotAdapter({ mode:'real', app:{ contentDirector:{ model:{ deepSeek:model } }, store:{},
+    editorial:{ publicOrigin:'https://review.test' } } });
+  const records = new Map();
+  const journal = { get:({key}) => records.get(key), list:() => [...records.values()],
+    append:row => { records.set(row.key,row); return row; } };
+  const core = createBotCore({ clock:()=>now, mode:'real', journal });
+  t.after(core.close);
+  const owner = {role:'owner',workspaceId:'fixture',projectId:'news',actorId:'owner'};
+  const worker = {...owner,role:'worker',actorId:'worker'};
+  const { taskId } = core.createQuickTask({ objective, requestId:'fixture-news-deliverables' }, owner);
+  const operations = createBotOperations({ mode:'real', modelReady:true, clock:()=>now, perRequestMetering:true,
+    readNewsFacts:async () => [fact], native:{ ...native, readNewsCopyReviewSources:input =>
+      native.readNewsCopyReviewSources({ ...input, fetchImpl:async () => Response.json(release) }) } });
+  await runBotStep(core, operations, core.claim({ taskId },worker),worker);
+  const task = core.getTask(taskId,owner);
+  assert.equal(task.state,'succeeded');
+  assert.deepEqual(scenes,['content.section','content.repair.copyedit']);
+  assert.equal(websiteEditionFor(task.steps[0].output.newsBrief),null);
 });
 
 test('full texts and quoted points stay paired even when the claim store returns a different order', async () => {
