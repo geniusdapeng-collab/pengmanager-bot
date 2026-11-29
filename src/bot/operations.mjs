@@ -315,12 +315,15 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         settle:async (costId,orderHash,cost) => core.settleCost({costId,status:'settled',actualMinor:cost.actualMinor,
           evidenceRef:cost.receiptRef,providerRef:orderHash},auth),
         assertAuthorized:async () => {
-        const current = core.getMandate(mandate.id,auth);
-        if (current.state !== 'active' || current.revision !== mandate.revision ||
-            current.trustScope.newsSite?.fingerprint !== signedSite.fingerprint) {
-          fail(409,'NEWS_SITE_SCOPE_CHANGED','官网投稿授权已变更。');
-        }
-        await core.checkpoint({id:step.id,epoch:step.epoch,output},auth);
+          const current = core.getMandate(mandate.id,auth);
+          const order = operations.newsSite.readOrder(mandate.id,task.id);
+          if (current.state !== 'active' || current.revision !== mandate.revision ||
+              current.trustScope.newsSite?.fingerprint !== signedSite.fingerprint ||
+              order?.origin !== signedSite.origin || order.briefHash !== hashObject(edition)) {
+            fail(409,'NEWS_SITE_SCOPE_CHANGED','官网投稿授权或已签发版本已变更。');
+          }
+          if (edition.digest !== newsBrief.digest) output.publicationEdition = edition;
+          await core.checkpoint({id:step.id,epoch:step.epoch,output},auth);
       } });
       if (edition.digest !== newsBrief.digest && operations.newsSite.readOrder(mandate.id,task.id)) output.publicationEdition = edition;
       if (decision.state === 'public_verified') {

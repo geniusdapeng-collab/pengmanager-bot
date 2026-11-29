@@ -169,7 +169,7 @@ test('a legacy private brief links its separate public edition, while an already
       output:{newsBrief:legacy,code:'NEWS_PUBLICATION_TARGET_REQUIRED',dataMode:'fixture'}},worker);
     const key=site.describe(mandateId,true);
     core.configureNewsSite(mandateId,{origin,expectedRevision:1,idempotencyKey:'bind-fixture'},
-      {origin,fingerprint:key.fingerprint,reviewLimitMinor:0},owner);
+      {origin,fingerprint:key.fingerprint,reviewLimitMinor:alreadySigned ? 0 : 120},owner);
     if (alreadySigned) {
       const mandate=core.getMandate(mandateId,owner),task=core.getTask(taskId,owner);
       site=createNewsSubmission({directory,origin,clock:()=>issueTime,send:async (_target,body)=>{
