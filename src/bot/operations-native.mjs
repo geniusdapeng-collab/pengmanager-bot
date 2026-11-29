@@ -1,4 +1,4 @@
-import { requestNewsNotes } from './news-brief.mjs';
+import { readNewsCopyReviewSources, requestNewsCopyReview, requestNewsNotes } from './news-brief.mjs';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
@@ -703,6 +703,8 @@ export function createNativeBotAdapter({ app, mode = 'real', loadIllustration, a
     discoverCorrection,
     publishedContext,
     composeNewsNotes: input => requestNewsNotes(director.model?.deepSeek, input),
+    readNewsCopyReviewSources,
+    reviewNewsNotes: input => requestNewsCopyReview(director.model?.deepSeek, input),
     assessOpportunity: input => requestOpportunityAssessment(director.model?.deepSeek, input),
     normalizeZhihuScope,
     prepareArticle,
