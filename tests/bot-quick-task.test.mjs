@@ -124,6 +124,32 @@ test('private drafting with missing material asks for input; the research path r
   assert.equal(core.listCosts(owner).length, 0);
 });
 
+test('分别写 routes to daily news while an explicit 别写 keeps research-only scope', async t => {
+  const core = createBotCore({ clock: () => start });
+  t.after(core.close);
+  let sourceReads = 0;
+  const operations = createBotOperations({ mode: 'fixture', native: { mode: 'fixture', resolveClaims: () => [] },
+    async readNewsFacts() { sourceReads++; return []; } });
+  const writing = '每天写一篇 AI BOT 最新资讯，分别写清改了什么和怎么验证';
+  const cases = [
+    [writing + '，配图后自动发布到官网。', 'standard', ['daily-news-brief', 'requested-publication']],
+    [writing + '，仅供内部。', 'draft_only', ['daily-news-brief']],
+    [writing + '。别写稿，只给我事实和出处。', 'research_only', []],
+    [writing + '。这部分别写进任何稿件。', 'research_only', []],
+  ];
+  for (const [index, [objective, workMode, goals]] of cases.entries()) {
+    const { taskId, mandateId } = core.createQuickTask({ objective, requestId: 'chinese-news-' + index }, owner);
+    const mandate = core.getMandate(mandateId, owner);
+    const task = core.getTask(taskId, owner);
+    assert.equal(mandate.workMode ?? 'standard', workMode);
+    assert.deepEqual(task.requiredOutcomes.map(goal => goal.id), goals);
+    const step = await runBotStep(core, operations, core.claim({ taskId }, worker), worker);
+    assert.equal(step.output.code, goals.length ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'PUBLIC_CLAIM_REQUIRED');
+  }
+  assert.equal(sourceReads, 2);
+  assert.deepEqual(core.listCosts(owner), []);
+});
+
 test('input limits and owner/project boundaries apply before any write', t => {
   const core = createBotCore({ clock: () => start });
   t.after(core.close);
