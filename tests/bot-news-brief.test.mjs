@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, isNewsBrief, publicNewsEditorialIssues, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, publicNewsEditorialIssues, requestNewsCopyReview, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
 
 const now = Date.parse('2026-06-04T03:00:00Z');
 const objective = '每天整理 AI BOT 的新进展，写一篇图文';
@@ -94,6 +94,48 @@ const readerGuide = { audience: '接手断点任务的运行维护同事', probl
   steps: [{ instruction: '中断之前保留该次运行的追踪标识。', evidenceIndex: 0 },
     { instruction: '恢复任务后记录当前的追踪标识。', evidenceIndex: 0 }],
   verification: '两次追踪标识应一致，缺值时检查恢复记录是否对应本次运行。' };
+
+test('public gate catches a generic name fused to a repository suffix and keeps the official citation bytes', () => {
+  const project = 'openai/openai-agents-python', version = 'v0.26.1';
+  const url = 'https://github.com/' + project + '/releases/tag/' + version;
+  const originalQuote = 'Replay Chat Completions handoffs with null reasoning content';
+  const note = '- ' + originalQuote;
+  const source = { ...fact, project, version, sourceUrl: url, reviewedSource: {
+    ...fact.reviewedSource, registeredClaimUrl: url, excerpt: note, sha256: hashText(note),
+  } };
+  const draft = { ...copy, sections: [{ ...copy.sections[0], points: [originalQuote] }], readerGuide: {
+    ...readerGuide, steps: [{ instruction: '在测试环境确认 OpenAI-agents-python 为 0.26.1。', evidenceIndex: 0 }, readerGuide.steps[1]],
+  } };
+  const awkward = make([source], draft);
+  assert.match(awkward.readerGuide.steps[0].instruction, /大模型服务商-agents-python/u);
+  assert.ok(isNewsBrief(awkward), 'a previous signed edition can still be read by digest');
+  assert.deepEqual(publicNewsEditorialIssues(awkward), ['PUBLIC_NEWS_MANGLED_PRODUCT_REFERENCE']);
+  const corrected = make([source], { ...draft, readerGuide: { ...draft.readerGuide, steps: [
+    { instruction: '查看测试环境的依赖清单，记录这套 Python 智能体开发工具包实际安装的版本。', evidenceIndex: 0 },
+    readerGuide.steps[1],
+  ] } });
+  assert.deepEqual(publicNewsEditorialIssues(corrected), []);
+  assert.equal(corrected.sources[0].url, url);
+  assert.equal(corrected.sources[0].label, project + ' · ' + version);
+  assert.deepEqual(corrected.sections[0].evidence, [originalQuote]);
+});
+
+test('writer and independent copy review receive the same public evidence and local verification boundaries', async () => {
+  const requests = [];
+  const model = { completeTask(request) { requests.push(request); } };
+  const brief = make([fact], { ...copy, readerGuide });
+  await requestNewsNotes(model, { objective, facts: [fact] });
+  await requestNewsCopyReview(model, { objective, brief,
+    facts: [{ ...fact, releaseBody: excerpt, releaseBodyHash: hashText(excerpt) }] });
+  assert.deepEqual(requests.map(request => request.scene), ['content.section', 'content.repair.copyedit']);
+  for (const request of requests) {
+    const system = request.messages[0].content;
+    assert.match(system, /发行说明未列出某项变化[\s\S]+不能从未提及推断功能未改/u);
+    assert.match(system, /先核对实际运行环境中的版本，再向官方发行与适用条件对照/u);
+    assert.match(system, /严格小于不能写成小于等于/u);
+    assert.match(system, /准确的中文用途名称[\s\S]+完整仓库身份通过已核验的来源链接和原引语展示/u);
+  }
+});
 
 test('legacy brief remains verifiable, while a new signed article requires useful non-repeating copy and guide steps', () => {
   assert.ok(isNewsBrief(make()));
