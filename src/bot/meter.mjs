@@ -30,6 +30,17 @@ async function boundedBody(response) {
   return Buffer.concat(parts).toString("utf8");
 }
 
+function requireCostAdmission(check) {
+  try {
+    return check();
+  } catch (error) {
+    if (error instanceof BotError && ["BUDGET_EXCEEDED", "COST_AUTHORIZATION_STALE"].includes(error.code)) {
+      throw new ModelAdmissionError(error);
+    }
+    throw error;
+  }
+}
+
 // Rates are the operator's contract in minor currency units per million tokens.
 // The pre-dispatch bound uses the registered provider context window, even if the prompt is short.
 export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl = fetch, taskQuota }) {
@@ -112,15 +123,9 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
         }
         return quota ? admitProviderQuota(quota, hold, row, receipts) : undefined;
       } : undefined;
-      let cost;
-      try {
-        cost = core.reserveCost({ id: step.id, epoch: step.epoch, requestKey, currency: pricing.currency,
-          reservedMinor: reserve, provider: dest.origin, requestHash: tariffHash }, auth,
-        admit, isSearch ? undefined : row => isReconciledModelRejection(row, receipts));
-      } catch (error) {
-        if (error instanceof BotError && error.code === "BUDGET_EXCEEDED") throw new ModelAdmissionError(error);
-        throw error;
-      }
+      const cost = requireCostAdmission(() => core.reserveCost({ id: step.id, epoch: step.epoch, requestKey,
+        currency: pricing.currency, reservedMinor: reserve, provider: dest.origin, requestHash: tariffHash }, auth,
+      admit, isSearch ? undefined : row => isReconciledModelRejection(row, receipts)));
       const saved = readRecord(join(receipts, cost.id + ".json"));
       const restore = row => {
         const output = JSON.parse(row.body);
@@ -144,7 +149,7 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
         return new Response(row.body, { status: 200, headers: { "Content-Type": "application/json" } });
       };
       if (saved) return restore(saved);
-      const permit = core.markCostDispatched({ costId: cost.id, id: step.id, epoch: step.epoch }, auth);
+      const permit = requireCostAdmission(() => core.markCostDispatched({ costId: cost.id, id: step.id, epoch: step.epoch }, auth));
       if (!permit.execute) fail(409, "ORIGINAL_COST_RECONCILIATION_REQUIRED", "An earlier request needs its original provider receipt.");
       try {
         const response = await fetchImpl(url, { ...options, redirect: "error" });
