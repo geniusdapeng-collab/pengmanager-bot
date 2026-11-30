@@ -11,6 +11,8 @@ import { isPublicNewsBrief } from './news-brief.mjs';
 
 const HEX = /^[a-f0-9]{64}$/u;
 const RELEASE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/u;
+const REVIEW_STAGES = new Set(['source_check', 'reader_quality', 'source_review', 'visual_render',
+  'media_review', 'edition_review', 'publication_review', 'public_readback']);
 const forbidden = new BlockList();
 for (const [network, bits] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],
   ['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],
@@ -151,7 +153,8 @@ export function createNewsSubmission({ directory, origin: setting, send = exchan
     }
     if (cost.state === 'pending' || ['accepted','processing'].includes(receipt.state)) return cost.state === 'settled' ? retry('NEWS_SITE_RECEIPT_PENDING') : poll('NEWS_SITE_RECEIPT_PENDING');
     if (receipt.state === 'blocked') return {...waiting('NEWS_SITE_REVIEW_BLOCKED'),
-      ...(typeof receipt.code === 'string' && /^[A-Z0-9_]{1,80}$/u.test(receipt.code) ? {siteCode:receipt.code} : {})};
+      ...(typeof receipt.code === 'string' && /^[A-Z0-9_]{1,80}$/u.test(receipt.code) ? {siteCode:receipt.code} : {}),
+      ...(REVIEW_STAGES.has(receipt.siteStage) ? {siteStage:receipt.siteStage} : {})};
     let url;
     try { url = new URL(receipt.url); } catch { return waiting('NEWS_SITE_RECEIPT_MISMATCH'); }
     if (receipt.state !== 'public_verified' || url.origin !== origin || url.username || url.password || url.hash || url.search ||

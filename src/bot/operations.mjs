@@ -9,7 +9,7 @@ import { describeChannelExceptions, loadOperationsCatalog, planChannels } from '
 import { isPrivateNewsTask } from './news-scoped-facts.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
-import { buildNewsBrief, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, websiteEditionFor } from './news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, publicNewsEditorialIssues, websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -18,6 +18,7 @@ export { createNativeBotAdapter, createIllustrationInbox } from './operations-na
 export { createGeoBotAdapter } from './operations-geo.mjs';
 
 const RETRY_DELAY = 30_000;
+const NEWS_SOURCE_RECHECK_DELAY = 30 * 60_000;
 const REF = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/u;
 const SHA = /^[a-f0-9]{64}$/u;
 const PENDING_REVIEW = new Set(['AI_APPROVAL_PENDING', 'AI_APPROVAL_WORKER_REQUIRED',
@@ -219,8 +220,9 @@ function report(core, step, auth, status, output, extra = {}) {
 function hold(core, step, auth, operations, result, required = true) {
   const status = result.state === 'retry' ? 'retry' : result.state === 'needs_reconcile' ? 'needs_reconcile' :
     required ? 'waiting_input' : 'succeeded';
+  const pause = result.code === 'NEWS_SOURCE_NO_NEW_MATERIAL' ? NEWS_SOURCE_RECHECK_DELAY : RETRY_DELAY;
   return report(core, step, auth, status, { ...step.output, ...result, dataMode: operations.mode }, {
-    ...(status === 'retry' ? { retryAt: operations.clock() + RETRY_DELAY } : {}),
+    ...(status === 'retry' ? { retryAt: operations.clock() + pause } : {}),
     ...(status === 'retry' && result.pendingCostId ? { pendingCostIds: [result.pendingCostId] } : {}),
   });
 }
@@ -228,7 +230,7 @@ function hold(core, step, auth, operations, result, required = true) {
 async function restoreNewsFacts(operations, mandate, task, brief) {
   const publicIds = brief.sources.filter(source => !source.privateSourceScope).map(source => source.claimId);
   const approved = publicIds.length ? await operations.native.resolveClaims(publicIds) : [];
-  return Promise.all(brief.sources.map(async source => {
+  const facts = await Promise.all(brief.sources.map(async source => {
     if (source.privateSourceScope) {
       const fact = await operations.readNewsFacts?.resolvePrivate?.({ mandate, task, source });
       if (!fact || fact.claimId !== source.claimId || !newsSourceFitsScope(fact, brief.privateSourceScope)) {
@@ -244,6 +246,7 @@ async function restoreNewsFacts(operations, mandate, task, brief) {
     const [project, version] = source.label.split(' · ');
     return { ...fact, project, version, publishedAt:source.publishedAt, sourceDigest:identity.sourceDigest };
   }));
+  return await operations.readNewsFacts?.editorialContextFor?.({ mandate, task, facts }) ?? facts;
 }
 
 async function dispatchNewsModel(operations, work) {
@@ -256,7 +259,12 @@ async function dispatchNewsModel(operations, work) {
   }
 }
 
-async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, facts) {
+function withEditorialContext(facts, previousIdentity) {
+  const context = facts.map(fact => fact.editorialContext?.length ? fact.editorialContext.map(row => row.digest) : null);
+  return context.some(Boolean) ? [previousIdentity, context] : previousIdentity;
+}
+
+async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, facts, editorialNotes) {
   const native = operations.native;
   if (operations.mode === 'fixture' && !native.reviewNewsNotes) return websiteEditionFor(brief);
   if (!operations.modelReady || !native.reviewNewsNotes || !native.readNewsCopyReviewSources) {
@@ -265,20 +273,62 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
   const { sources, review } = await dispatchNewsModel(operations, async () => {
     const restored = facts ?? await restoreNewsFacts(operations, mandate, task, brief);
     const sources = await native.readNewsCopyReviewSources({ brief, facts:restored });
-    const requestIdentity = hashObject([brief.digest, sources.map(fact => fact.releaseBodyHash)]);
+    const sourceIdentity = withEditorialContext(sources, [brief.digest, sources.map(fact => fact.releaseBodyHash)]);
+    const requestIdentity = hashObject(editorialNotes ? [sourceIdentity, editorialNotes] : sourceIdentity);
+    if (editorialNotes) {
+      const repair = step.output.newsEditorialRepair;
+      if (repair.requestIdentity && repair.requestIdentity !== requestIdentity) {
+        fail(422, 'NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED', 'The official evidence changed since this editorial repair began.');
+      }
+      if (!repair.requestIdentity) {
+        step.output = { ...step.output, newsEditorialRepair:{ ...repair, requestIdentity } };
+        await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+      }
+    }
     const review = await paidAction(core, operations, step, auth, 'news_copy_review',
-      () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources }), { requestIdentity });
+      () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources,
+        ...(editorialNotes ? { editorialNotes } : {}) }), { requestIdentity });
     return { sources, review };
   });
   // Early briefs predate stored claimText. Keep every source, quote and chart value frozen.
   const originalFacts = sources.map((fact, i) => ({ ...fact, text:brief.sources[i].claimText }));
   const edition = buildNewsBrief({ facts:originalFacts, now:Date.parse(brief.issuedAt), copy:review?.value, privateSourceScope:brief.privateSourceScope });
   if (!edition || hashObject(edition.sources) !== hashObject(brief.sources) ||
+      (brief.supplementalSources !== undefined && hashObject(edition.supplementalSources ?? []) !== hashObject(brief.supplementalSources)) ||
       hashObject(edition.sections.map(section => section.evidence)) !== hashObject(brief.sections.map(section => section.evidence)) ||
       hashObject(edition.figure) !== hashObject(brief.privateSourceScope ? brief.figure : websiteEditionFor(brief).figure)) {
     fail(422, 'NEWS_EDITORIAL_REVIEW_REQUIRED', 'The copy edit must preserve the original supporting evidence.');
   }
   return edition;
+}
+
+function linkNewsEdition(revision, original) {
+  if (revision.digest === original.digest) return undefined;
+  const { digest, ...content } = revision;
+  const linked = { ...content, originalDigest:original.digest };
+  return { ...linked, digest:hashObject(linked) };
+}
+
+async function checkNewsEdition(core, operations, step, auth, mandate, task, original, edition) {
+  const issues = publicNewsEditorialIssues(edition);
+  if (!issues.length) return [];
+  const recorded = step.output?.newsEditorialRepair;
+  if (recorded?.revisedDigest) return issues;
+  // Record the exact input before calling the metered editor. A lost lease
+  // replays the same request/receipt, while an exhausted pass awaits input.
+  const repair = recorded ?? { inputDigest:edition.digest, issueCodes:issues };
+  if (repair.inputDigest !== edition.digest || hashObject(repair.issueCodes) !== hashObject(issues)) {
+    fail(422, 'NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED', 'The saved editorial repair must resume its exact pre-publication edition.');
+  }
+  step.output = { ...step.output, newsEditorialRepair:repair };
+  await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+  const revised = await copyEditNewsBrief(core, operations, step, auth, mandate, task, edition, undefined, issues);
+  const linked = linkNewsEdition(revised, original);
+  const { reviewedNewsEdition, ...saved } = step.output;
+  step.output = { ...saved, ...(linked ? { reviewedNewsEdition:linked } : {}),
+    newsEditorialRepair:{ ...saved.newsEditorialRepair, revisedDigest:(linked ?? original).digest } };
+  await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+  return publicNewsEditorialIssues(linked ?? original);
 }
 
 async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
@@ -299,7 +349,9 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       const reviewFact = chargeReview(core, operations, step, auth);
       const runReview = (input, run) => dispatchNewsModel(operations, () => reviewFact(input, run));
       facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
-      if (!facts.length) return hold(core, step, auth, operations, { state: 'retry', code: 'NEWS_SOURCE_MATERIAL_PENDING' });
+      if (!facts.length) return hold(core, step, auth, operations, {
+        state:'retry', code:operations.mode === 'fixture' ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
+      });
       if (!facts.every(fact => newsSourceFitsScope(fact, privateSourceScope))) {
         fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'The reviewed facts do not belong to this news task.');
       }
@@ -308,7 +360,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       }
       const objective = mandate.objective;
       const now = operations.clock();
-      const requestIdentity = hashObject({ objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) });
+      const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) }));
       const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
         () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope }), { requestIdentity }));
       draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope });
@@ -327,20 +379,24 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       if (!signed && step.output?.reviewedNewsDigest !== newsBrief.digest &&
           !(isNewsBrief(reviewedEdition) && reviewedEdition.originalDigest === newsBrief.digest)) {
         const revised = await copyEditNewsBrief(core, operations, step, auth, mandate, task, newsBrief);
-        if (revised.digest !== newsBrief.digest) {
-          const { digest, ...content } = revised;
-          const linked = { ...content, originalDigest:newsBrief.digest };
-          reviewedEdition = { ...linked, digest:hashObject(linked) };
-        }
+        reviewedEdition = linkNewsEdition(revised, newsBrief);
         step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}) };
         await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+      }
+      if (!signed && operations.mode === 'real') {
+        const issues = await checkNewsEdition(core, operations, step, auth, mandate, task, newsBrief, reviewedEdition ?? newsBrief);
+        if (issues.length) return hold(core, step, auth, operations, {
+          code:'NEWS_EDITORIAL_QUALITY_REQUIRED', editorialIssues:issues,
+        });
+        reviewedEdition = step.output?.reviewedNewsEdition;
       }
       const edition = signed?.brief ?? reviewedEdition ?? newsBrief;
       if (!isPublicNewsBrief(newsBrief) || !isPublicNewsBrief(edition)) {
         fail(422, 'NEWS_SITE_SCOPE_CHANGED', 'The website requires an edition with publicly eligible sources.');
       }
       const output = { newsBrief, ...(step.output?.reviewedNewsDigest ? { reviewedNewsDigest:step.output.reviewedNewsDigest } : {}),
-        ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}) };
+        ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}),
+        ...(step.output?.newsEditorialRepair ? { newsEditorialRepair:step.output.newsEditorialRepair } : {}) };
       const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
         reserve:async (orderHash,limitMinor) => {
           const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,
@@ -765,6 +821,12 @@ export async function runBotStep(core, operations, step, auth) {
     }
   } catch (error) {
     const code = stateCode(error, 'BOT_NATIVE_OPERATION_FAILED');
+    if (['NEWS_SOURCE_NO_NEW_MATERIAL', 'NEWS_SOURCE_REVIEW_REQUIRED'].includes(code)) {
+      return hold(core, step, auth, operations, { code,
+        ...(code === 'NEWS_SOURCE_NO_NEW_MATERIAL' ? { state:'retry' } : {}),
+        ...(error.details?.sourceStatus ? { sourceStatus:error.details.sourceStatus } : {}),
+      });
+    }
     if (PENDING_REVIEW.has(code) || ['BOT_NEWS_SOURCES_UNAVAILABLE','NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE',
       'NEWS_MODEL_BALANCE_INSUFFICIENT','NEWS_MODEL_BALANCE_UNAVAILABLE'].includes(code)) return hold(core, step, auth, operations, {
       state: 'retry', code, ...(error.botPendingCostId ? { pendingCostId: error.botPendingCostId } : {}),

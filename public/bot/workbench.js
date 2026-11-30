@@ -963,8 +963,17 @@ const newsReasons = {
   NEWS_PUBLICATION_TARGET_REQUIRED: "这项委托还没有绑定可用的发布渠道和目标账号。现有图文可在此阅读和下载。",
   NEWS_PUBLICATION_READBACK_REQUIRED: "已指定发布目标，正在等待平台核实同一份图文的回执。",
   NEWS_SOURCE_MATERIAL_PENDING: "云端正在等待符合这项委托的近期资讯。",
+  NEWS_SOURCE_NO_NEW_MATERIAL: "还没有符合委托范围的新资料，云端会按计划继续查找。",
+  NEWS_SOURCE_REVIEW_REQUIRED: "找到了官方资料，事实审核仍缺少足以支持公开发表的证据。",
   BOT_NEWS_SOURCES_UNAVAILABLE: "本次资讯来源暂时不可用，请在此查看后续执行记录。",
   NEWS_EDITORIAL_REVIEW_REQUIRED: "稿件与已核来源还需交叉核对。请查看原任务的审阅记录。",
+  NEWS_EDITORIAL_QUALITY_REQUIRED: "稿件经一次修订后仍需要编辑复核，官网尚未收稿。",
+  NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED: "修订期间官方资料发生变化，这篇稿件需要重新核对来源。",
+  NEWS_SITE_REVIEW_BLOCKED: "官网暂停了这篇稿件的发布。",
+};
+const newsSiteStages = {
+  source_check: "来源核对", reader_quality: "阅读体验检查", source_review: "事实审核", visual_render: "配图生成",
+  media_review: "图片审核", edition_review: "图文审核", publication_review: "发布审核", public_readback: "公开页面核验",
 };
 
 function taskEvidence(task) {
@@ -980,7 +989,9 @@ function taskEvidence(task) {
     privateWork?.kind === "research" ? panel("研究结果", feed(list(privateWork.claims), claim => item(
       claim.claimId, "已核事实", "", publicLink(claim.sourceUrl, "读取来源")), empty("暂无可用已核事实", "登记明确来源后再补充证据。"))) : null;
   return node("div", { class: "stack" },
-    newsBriefPanel(steps), waiting && node("p", { class: "message" }, newsReasons[waiting.output.code]),
+    newsBriefPanel(steps), waiting && node("p", { class: "message" }, newsReasons[waiting.output.code],
+      newsSiteStages[waiting.output.siteStage] && `当前停在${newsSiteStages[waiting.output.siteStage]}。`,
+      waiting.output.code === "NEWS_SOURCE_NO_NEW_MATERIAL" && waiting.dueAt && `下次检查 ${date(waiting.dueAt)}。`),
     privateResult, partialTaskEvidence(task), taskHandoffs(task), costDetails(costs),
     observations.length > 0 && node("details", { class: "details" }, node("summary", {}, "复测回执与进度"),
       node("ul", { class: "list" }, observations.map(row => item(

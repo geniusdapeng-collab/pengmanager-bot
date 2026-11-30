@@ -780,7 +780,11 @@ export function createBotCore({
     const leaseMs = integer(input.leaseMs ?? 90_000, 'leaseMs', 100, 300_000);
     const taskId = input.taskId === null || input.taskId === undefined ? null : identifier(input.taskId, 'taskId');
     const adminOnly = input.adminOnly === true;
+    const newsOnly = input.newsOnly === true;
     if (adminOnly && (ctx.role !== 'reviewer' || !taskId)) fail(403, 'ADMIN_REVIEW_NOT_AUTHORIZED', 'Administrative review requires its exact dedicated task.');
+    if (newsOnly && (ctx.role !== 'worker' || usable.some(kind => kind !== 'discover'))) {
+      fail(403, 'NEWS_WORK_KIND_DENIED', 'Additional news workers may only claim discovery steps.');
+    }
     if (!usable.length) return null;
     return transaction(() => {
       const at = now();
@@ -789,6 +793,16 @@ export function createBotCore({
       const step = get(`SELECT s.* FROM steps s JOIN tasks t ON t.id = s.task_id JOIN mandates m ON t.mandate_id = m.id
         WHERE s.scope = ? AND s.kind IN (${kindsSql}) AND s.state = 'queued' AND s.due_at <= ?
         AND (? IS NULL OR t.id = ?)
+        AND (? = 0 OR EXISTS (
+          SELECT 1 FROM json_each(t.commitments) goal
+          WHERE json_extract(goal.value, '$.id') = '${NEWS_BRIEF_GOAL}' AND json_extract(goal.value, '$.outcome') = 'result'
+        ))
+        AND (s.kind <> 'discover' OR NOT EXISTS (
+          SELECT 1 FROM steps busy JOIN tasks active_task ON active_task.id = busy.task_id
+          WHERE active_task.mandate_id = t.mandate_id AND busy.kind = 'discover' AND busy.state = 'leased'
+          AND EXISTS (SELECT 1 FROM json_each(t.commitments) goal
+            WHERE json_extract(goal.value, '$.id') = '${NEWS_BRIEF_GOAL}' AND json_extract(goal.value, '$.outcome') = 'result')
+        ))
         AND ((? = 1 AND json_extract(s.input, '$.adminOnly') = 1)
           OR (? = 0 AND json_extract(s.input, '$.adminOnly') IS NOT 1))
         AND (s.kind = 'reconcile' OR (m.state = 'active' AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -815,7 +829,7 @@ export function createBotCore({
           FROM steps d WHERE d.task_id = s.task_id AND d.kind IN ('discover','research') AND d.state = 'succeeded'), 0) DESC,
         COALESCE((SELECT MAX(MIN(100, MAX(0, CAST(json_extract(d.output, '$.queue.modelPriority') AS INTEGER))))
           FROM steps d WHERE d.task_id = s.task_id AND d.kind IN ('discover','research') AND d.state = 'succeeded'), 0) DESC,
-        t.priority DESC, s.due_at, s.rowid LIMIT 1`, ctx.scope, ...usable, at, taskId, taskId,
+        t.priority DESC, s.due_at, s.rowid LIMIT 1`, ctx.scope, ...usable, at, taskId, taskId, Number(newsOnly),
       Number(adminOnly), Number(adminOnly), at, at, at - QUEUE_AGE_MS, at + QUEUE_DEADLINE_MS, at - QUEUE_AGE_MS, at - QUEUE_AGE_MS);
       if (!step) return null;
       const task = taskRow(step.task_id, ctx);
@@ -966,7 +980,7 @@ export function createBotCore({
       let state = status;
       let due = step.due_at;
       if (status === 'retry') {
-        const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_RECEIPT_PENDING','NEWS_SITE_READBACK_PENDING','NEWS_SOURCE_MATERIAL_PENDING', 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
+        const awaitsOriginal = step.kind === 'reconcile' || ['NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_RECEIPT_PENDING','NEWS_SITE_READBACK_PENDING','NEWS_SOURCE_MATERIAL_PENDING', 'NEWS_SOURCE_NO_NEW_MATERIAL', 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'BOT_NEWS_SOURCES_UNAVAILABLE', 'AI_APPROVAL_PENDING', 'NATIVE_ARTICLE_RUNNING',
           'NEWS_MODEL_BALANCE_INSUFFICIENT', 'NEWS_MODEL_BALANCE_UNAVAILABLE', 'SIGNED_ILLUSTRATIONS_REQUIRED',
           'CONTENT_JOB_BUSY', 'AI_APPROVAL_PROVIDER_RATE_LIMIT'].includes(input.output?.code);
         state = step.epoch >= 5 && !awaitsOriginal ? 'failed' : 'queued';

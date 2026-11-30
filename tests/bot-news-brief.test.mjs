@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, isNewsBrief, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, publicNewsEditorialIssues, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
 
 const now = Date.parse('2026-06-04T03:00:00Z');
 const objective = '每天整理 AI BOT 的新进展，写一篇图文';
@@ -88,4 +88,45 @@ test('public copy applies the site naming rule without changing quoted source by
   assert.equal(websiteEditionFor(brief),brief);
   const normalizedOnly = {...authored, sections:[{...authored.sections[0],points:[exact.normalize('NFKC').replaceAll('  ',' ')]}]};
   assert.equal(make([source],normalizedOnly),null);
+});
+
+const readerGuide = { audience: '接手断点任务的运行维护同事', problem: '怎样核对恢复前后是同一次运行？',
+  steps: [{ instruction: '中断之前保留该次运行的追踪标识。', evidenceIndex: 0 },
+    { instruction: '恢复任务后记录当前的追踪标识。', evidenceIndex: 0 }],
+  verification: '两次追踪标识应一致，缺值时检查恢复记录是否对应本次运行。' };
+
+test('legacy brief remains verifiable, while a new signed article requires useful non-repeating copy and guide steps', () => {
+  assert.ok(isNewsBrief(make()));
+  assert.deepEqual(publicNewsEditorialIssues(make()), ['PUBLIC_NEWS_NEEDS_READER_GUIDE']);
+  const complete = make([fact], { ...copy, readerGuide });
+  assert.deepEqual(complete.readerGuide, readerGuide);
+  assert.deepEqual(publicNewsEditorialIssues(complete), []);
+  assert.equal(websiteEditionFor(complete), complete);
+  const invalid = make([fact], { ...copy, readerGuide: { ...readerGuide, steps: [readerGuide.steps[0], readerGuide.steps[0]] },
+    sections: [{ ...copy.sections[0], body: copy.intro + '\n\n' + copy.sections[0].body }] });
+  assert.deepEqual(publicNewsEditorialIssues(invalid), ['PUBLIC_NEWS_DUPLICATE_GUIDE_ACTIONS', 'PUBLIC_NEWS_REPEATED_COPY']);
+  assert.equal(make([fact], { ...copy, readerGuide: { ...readerGuide, steps: [
+    { ...readerGuide.steps[0], evidenceIndex: 1 }, readerGuide.steps[1] ] } }).readerGuide, undefined);
+});
+
+test('LangGraph guidance requires the full executable command and binds only canonical supplemental references', async () => {
+  const project = 'langchain-ai/langgraph', sourceUrl = 'https://github.com/' + project + '/releases/tag/' + encodeURIComponent(version);
+  const context = { url: 'https://github.com/' + project + '/pull/9793', title: 'Release-linked detail',
+    body: 'The command is langgraph deploy list --json. A missing URL is null.', mergedAt: fact.publishedAt };
+  context.digest = hashText(context.title + '\n\n' + context.body);
+  const source = { ...fact, project, sourceUrl, editorialContext: [context],
+    reviewedSource: { ...fact.reviewedSource, registeredClaimUrl: sourceUrl } };
+  const draft = { ...copy, readerGuide, sections: [{ ...copy.sections[0],
+    body: '先在已授权的客户端执行 deploy list --json 并找到部署记录，再到交接表中核对网址。' }] };
+  const bad = make([source], draft);
+  assert.deepEqual(publicNewsEditorialIssues(bad), ['PUBLIC_NEWS_INCOMPLETE_LANGGRAPH_COMMAND']);
+  const good = make([source], { ...draft, sections: [{ ...draft.sections[0],
+    body: draft.sections[0].body.replace('deploy list', 'langgraph deploy list') }] });
+  assert.deepEqual(publicNewsEditorialIssues(good), []);
+  assert.deepEqual(good.supplementalSources, [{ sourceIndex: 0, url: context.url, excerptHash: context.digest }]);
+  assert.ok(!JSON.stringify(good).includes(context.body));
+  assert.equal(make([{ ...source, editorialContext: [{ ...context, url: context.url + '/pull/123' }] }], draft), null);
+  let input;
+  await requestNewsNotes({ completeTask(request) { input = JSON.parse(request.messages[1].content); } }, { objective, facts: [source] });
+  assert.deepEqual(input.sources[0].editorialContext, [context]);
 });

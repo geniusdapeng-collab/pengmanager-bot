@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createBotCore } from '../src/bot/core.mjs';
+import { DAY, fail } from '../src/bot/core-store.mjs';
+import { createDaemon } from '../src/bot/daemon.mjs';
+import { createNewsSubmission } from '../src/bot/news-submission.mjs';
+import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
+import { identifySourceCandidate } from '../src/bot/sources.mjs';
+import { hashObject, hashText } from '../src/domain/hash.mjs';
+
+const owner = { role:'owner', workspaceId:'test', projectId:'news', actorId:'owner' };
+const system = { ...owner, role:'system', actorId:'scheduler' };
+const worker = { ...owner, role:'worker', actorId:'worker' };
+const origin = 'https://edition.example.test';
+const start = Date.parse('2026-11-30T10:00:00+08:00');
+const objective = '给负责上线的运营人员，每天写一篇 AI BOT 最新资讯，配图后发布到网站。';
+
+function createJournal() {
+  const rows = new Map();
+  return {
+    get: ({ key }) => rows.get(key),
+    list: () => [...rows.values()],
+    append(row) { rows.set(row.key, row); return row; },
+  };
+}
+
+test('the production daemon runs three independent news leases and fences a second issue from the same mandate', async t => {
+  let now = start;
+  const core = createBotCore({ mode:'real', clock:() => now, journal:createJournal() });
+  t.after(core.close);
+  const queue = requestId => core.createQuickTask({ objective, requestId, timeZone:'Asia/Shanghai' }, owner);
+  const first = queue('first-real-news');
+  const second = queue('second-real-news');
+  const third = queue('third-real-news');
+  now += 20 * 3600000;
+  const sameMandate = core.runToday(first.mandateId, { idempotencyKey:'next-day-same-mandate' }, owner);
+  assert.notEqual(sameMandate.id, first.taskId);
+  const leaseActors = new Map();
+  let reportWork;
+  const release = new Promise(resolve => { reportWork = resolve; });
+  const daemon = createDaemon({ core, ctx:system, operations:{ mode:'real' }, sources:{ poll() {} }, notify() {},
+    meter:{ run:(_step, _actor, work) => work() },
+    async runStep(core, _operations, step, actor) {
+      leaseActors.set(step.taskId, actor.actorId);
+      await release;
+      core.report({ id:step.id, epoch:step.epoch, status:'waiting_input', output:{ code:'FIXTURE_HOLD' } }, actor);
+    } });
+  const pass = daemon.drainOnce();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(new Set(leaseActors.keys()), new Set([first.taskId, second.taskId, third.taskId]));
+    assert.equal(new Set(leaseActors.values()).size, 3);
+    assert.equal(core.claim({ taskId:sameMandate.id }, worker), null);
+    assert.throws(() => core.claim({ newsOnly:true }, worker), { code:'NEWS_WORK_KIND_DENIED' });
+  } finally {
+    reportWork();
+    await pass;
+    await daemon.stop();
+  }
+  assert.equal(core.claim({ taskId:sameMandate.id }, worker)?.taskId, sameMandate.id);
+});
+
+test('a missing release waits without cost, and a held fact review records a distinct reason', async t => {
+  let now = start;
+  const core = createBotCore({ mode:'real', clock:() => now, journal:createJournal() });
+  t.after(core.close);
+  const { taskId, mandateId } = core.createQuickTask({ objective, requestId:'source-waiting-reasons' }, owner);
+  let waitingCode = 'NEWS_SOURCE_NO_NEW_MATERIAL';
+  const operations = createBotOperations({ mode:'real', clock:() => now, native:{ mode:'real' },
+    readNewsFacts() {
+      fail(waitingCode === 'NEWS_SOURCE_NO_NEW_MATERIAL' ? 503 : 422, waitingCode, 'Fixture source response.', {
+        sourceStatus:{ reason:waitingCode === 'NEWS_SOURCE_NO_NEW_MATERIAL' ? 'no_new_material' : 'review_required',
+          candidateCount:waitingCode === 'NEWS_SOURCE_NO_NEW_MATERIAL' ? 0 : 1 },
+      });
+    } });
+  const work = () => runBotStep(core, operations, core.claim({ taskId }, worker), worker);
+  for (let i = 0; i < 6; i++) {
+    const step = await work();
+    assert.equal(step.state, 'queued');
+    assert.equal(step.output.sourceStatus.reason, 'no_new_material');
+    assert.equal(step.dueAt, now + 30 * 60_000);
+    assert.equal(core.claim({ taskId }, worker), null);
+    now = step.dueAt;
+  }
+  waitingCode = 'NEWS_SOURCE_REVIEW_REQUIRED';
+  const held = await work();
+  assert.equal(held.state, 'waiting_input');
+  assert.equal(held.output.code, waitingCode);
+  assert.equal(held.output.sourceStatus.candidateCount, 1);
+  assert.deepEqual(core.listCosts(owner, mandateId), []);
+  assert.equal(core.claim({ taskId }, worker), null);
+  assert.ok(now < start + DAY);
+});
+
+const sourceUrl = 'https://github.com/example/agent/releases/tag/v1';
+const excerpt = 'A disconnected job can now continue from its saved cursor.';
+const { id:claimId, sourceDigest } = identifySourceCandidate({ sourceUrl, text:excerpt, sourceExcerpt:excerpt });
+const fact = { claimId, sourceDigest, project:'example/agent', version:'v1', sourceUrl, state:'approved',
+  publishedAt:new Date(start).toISOString(), text:excerpt, reviewedSource:{ claimId, registeredClaimUrl:sourceUrl, excerpt,
+    sha256:hashText(excerpt), claimSourceReview:{ hash:hashText('approved quote') } } };
+const copy = { title:'掉线后的任务能接着做', intro:'任务恢复连接后，可以沿用之前保存的处理位置。',
+  sections:[{ claimId, heading:'断线后可以从哪一步继续', points:[excerpt],
+    body:'这次更新让中断的任务从保存的位置继续。值班人员可以选一项测试任务，记录断线前后显示的处理位置，再比较两次记录。' }] };
+const readerGuide = { audience:'AI 工人值班人员', problem:'任务中途掉线时，怎样检查恢复后有没有重复处理。',
+  steps:[{ instruction:'在测试环境启动一项可以中断的任务。', evidenceIndex:0 },
+    { instruction:'记录断线前后的处理位置和任务编号。', evidenceIndex:0 }],
+  verification:'确认恢复后沿用之前保存的处理位置，并检查结果是否重复。' };
+
+for (const scenario of ['signs once', 'holds once without signing', 'declines a changed release body']) {
+  test(`editorial repair resumes after a source outage and ${scenario}`, async t => {
+    const passes = scenario === 'signs once';
+    const changed = scenario === 'declines a changed release body';
+    let now = start, writes = 0, edits = 0, posts = 0, factReads = 0, receiptReads = 0;
+    let signedBody, interrupted = false;
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), 'real-news-pipeline-'));
+    const site = createNewsSubmission({ directory:join(directory, 'editorial'), origin, clock:() => now,
+      async send(_target, body) {
+        posts++;
+        if (signedBody) assert.equal(body, signedBody);
+        signedBody = body;
+        const order = JSON.parse(body);
+        return { status:200, type:'application/json', body:JSON.stringify({ schema:'pengmanager.news-receipt/v1',
+          mandateId:order.mandateId, taskId:order.taskId, briefHash:hashObject(order.brief), state:'blocked',
+          code:'NEWS_READER_GUIDE_INVALID', siteStage:'reader_quality',
+          cost:{ currency:'CNY', state:'settled', actualMinor:1, receiptRef:'fixture-site-cost' } }) };
+      } });
+    const config = { mode:'real', clock:() => now, journal:createJournal(), dbPath:join(directory, 'bot.sqlite'),
+      readNewsOrder:site.readOrder, readNewsPublication:site.readVerified };
+    let core = createBotCore(config);
+    t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
+    const { taskId, mandateId } = core.createQuickTask({ objective, requestId:'quality-repair-once' }, owner);
+    const key = site.describe(mandateId, true);
+    core.configureNewsSite(mandateId, { origin, expectedRevision:1, idempotencyKey:'bind-reader-quality' },
+      { origin, fingerprint:key.fingerprint, reviewLimitMinor:25 }, owner);
+    const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, newsSite:site,
+      async readNewsFacts() { factReads++; return [fact]; },
+      native:{ mode:'real', resolveClaims:async () => [fact],
+        composeNewsNotes() { writes++; return { value:copy }; },
+        readNewsCopyReviewSources({ facts }) {
+          if (++receiptReads === 2 && !changed) fail(503, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'Temporary release readback outage.');
+          const releaseBodyHash = hashText(changed && receiptReads > 2 ? excerpt + ' changed outside the selected quote' : excerpt);
+          return facts.map(row => ({ ...row, releaseBodyHash }));
+        },
+        reviewNewsNotes({ editorialNotes }) {
+          edits++;
+          if (edits === 1) assert.equal(editorialNotes, undefined);
+          else assert.deepEqual(editorialNotes, ['PUBLIC_NEWS_NEEDS_READER_GUIDE']);
+          return { value:edits === 2 && passes ? { ...copy, readerGuide } : copy };
+        } },
+      costPolicy:({ phase }) => ({ provider:'fixture-pricing', currency:'CNY', reservedMinor:5,
+        measure:() => ({ actualMinor:1, providerRef:phase + '-' + (writes + edits), evidenceRef:'local-test-cost' }) }),
+    });
+    const work = () => runBotStep(changed ? { ...core, checkpoint(input, auth) {
+      const result = core.checkpoint(input, auth);
+      if (!interrupted && input.output.newsEditorialRepair?.requestIdentity) {
+        interrupted = true;
+        fail(503, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'Temporary failure after pinning the copy input.');
+      }
+      return result;
+    } } : core, operations, core.claim({ taskId }, worker), worker);
+    const pending = await work();
+    assert.equal(pending.output.code, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE');
+    const original = pending.output.newsBrief;
+    assert.equal(pending.output.newsEditorialRepair.inputDigest, original.digest);
+    assert.equal(core.listCosts(owner, mandateId).length, 2);
+    assert.equal(site.readOrder(mandateId, taskId), null);
+    core.close();
+    core = createBotCore(config);
+    now = pending.dueAt;
+    const held = await work();
+    assert.equal(held.state, 'waiting_input', held.output.code);
+    assert.deepEqual(held.output.newsBrief, original);
+    if (changed) {
+      assert.match(pending.output.newsEditorialRepair.requestIdentity, /^[a-f0-9]{64}$/u);
+      assert.equal(held.output.code, 'NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED');
+      assert.equal(held.output.newsEditorialRepair.requestIdentity, pending.output.newsEditorialRepair.requestIdentity);
+      assert.equal(site.readOrder(mandateId, taskId), null);
+      assert.deepEqual([factReads, writes, edits, posts], [1, 1, 1, 0]);
+      assert.equal(core.getBudget(mandateId, owner).spentMinor, 2);
+      return;
+    }
+    assert.deepEqual([factReads, writes, edits], [1, 1, 2]);
+    const show = core.getTask(taskId, owner);
+    core.controlTask(taskId, { action:'resume', idempotencyKey:'verify-exact-replay', expectedRevision:show.revision }, owner);
+    const resumed = await work();
+    assert.equal(edits, 2);
+    assert.equal(resumed.output.newsEditorialRepair.revisedDigest, held.output.newsEditorialRepair.revisedDigest);
+    assert.deepEqual(resumed.output.newsBrief, original);
+    if (passes) {
+      assert.equal(held.output.code, 'NEWS_SITE_REVIEW_BLOCKED');
+      assert.equal(held.output.siteCode, 'NEWS_READER_GUIDE_INVALID');
+      assert.equal(held.output.siteStage, 'reader_quality');
+      const edition = site.readOrder(mandateId, taskId).brief;
+      assert.deepEqual(edition.readerGuide, readerGuide);
+      assert.equal(edition.originalDigest, original.digest);
+      assert.equal(edition.digest, held.output.newsEditorialRepair.revisedDigest);
+      assert.equal(resumed.output.publicationEdition.digest, edition.digest);
+      assert.equal(posts, 2);
+      assert.equal(core.getBudget(mandateId, owner).spentMinor, 4);
+    } else {
+      assert.equal(held.output.code, 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+      assert.deepEqual(held.output.editorialIssues, ['PUBLIC_NEWS_NEEDS_READER_GUIDE']);
+      assert.equal(site.readOrder(mandateId, taskId), null);
+      assert.equal(posts, 0);
+      assert.equal(core.getBudget(mandateId, owner).spentMinor, 3);
+    }
+    assert.equal(core.getBudget(mandateId, owner).reservedMinor, 0);
+  });
+}
