@@ -94,8 +94,9 @@ async function readRelease(endpoint, fetchImpl) {
       throw new Error('Release metadata returned HTTP ' + response.status);
     }
     return await boundedFeedJson(response);
-  } catch {
-    fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法回读官方发行信息。');
+  } catch (error) {
+    const details = error?.message === 'FEED_TOO_LARGE' ? { reason: 'response_too_large' } : undefined;
+    fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法回读官方发行信息。', details);
   }
 }
 
@@ -196,18 +197,41 @@ async function mergedReleaseDetails(fact, fetchImpl) {
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
   register, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
   const cache = new Map();
+  async function readCandidates(project, at, pageSize) {
+    const path = pageSize ? '?per_page=' + pageSize : '/latest';
+    const response = await readRelease(`https://api.github.com/repos/${project}/releases${path}`, fetchImpl);
+    if (pageSize && !Array.isArray(response)) fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '官方发行列表不可用。');
+    const releases = pageSize ? response.slice(0, pageSize) : [response];
+    return releases.map(release => releaseCandidate(project, release, at)).filter(Boolean);
+  }
+
+  async function readRecentCandidates(project, at) {
+    try {
+      return { candidates: await readCandidates(project, at, 8), limited: false };
+    } catch (error) {
+      if (error.details?.reason !== 'response_too_large') throw error;
+    }
+    try {
+      return { candidates: await readCandidates(project, at, 2), limited: true };
+    } catch (error) {
+      if (error.details?.reason !== 'response_too_large') throw error;
+      return { candidates: [], limited: true };
+    }
+  }
+
   function pollRelease(project, at, history = false) {
     const entry = project + (history ? ':history' : ':latest');
     const cached = cache.get(entry);
     if (cached && at - cached.startedAt < 15 * 60_000) return cached.read;
-    const read = (async () => {
-      const path = history ? '?per_page=8' : '/latest';
-      const response = await readRelease(`https://api.github.com/repos/${project}/releases${path}`, fetchImpl);
-      if (history && !Array.isArray(response)) fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '官方发行列表不可用。');
-      const releases = history ? response.slice(0, 8) : [response];
-      return releases.map(release => releaseCandidate(project, release, at)).filter(Boolean);
-    })();
-    cache.set(entry, { startedAt: at, read });
+    const read = history ? readRecentCandidates(project, at)
+      : readCandidates(project, at).then(candidates => ({ candidates, limited: false }));
+    const pending = { startedAt: at, read };
+    cache.set(entry, pending);
+    // Share an in-flight request. The worker's existing backoff governs
+    // another read after a failure, instead of replaying it for 15 minutes.
+    read.catch(() => {
+      if (cache.get(entry) === pending) cache.delete(entry);
+    });
     return read;
   }
 
@@ -221,15 +245,21 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     // exact-latest policy. No alternate repo is inferred from a linked PR.
     const history = allowAlternatives && projects.length === 1;
     const reads = await Promise.allSettled(projects.map(project => pollRelease(project, at, history)));
-    const available = reads.filter(read => read.status === 'fulfilled');
+    const available = reads.filter(read => read.status === 'fulfilled').map(read => read.value);
+    const limited = available.some(read => read.limited);
+    const found = available.flatMap(read => read.candidates).filter(item => !used.has(item.sourceUrl));
+    if (limited && !found.length) {
+      const latest = await pollRelease(projects[0], at);
+      found.push(...latest.candidates.filter(item => !used.has(item.sourceUrl)));
+    }
     const distinct = new Map();
-    for (const item of available.flatMap(row => row.value)) {
-      if (!used.has(item.sourceUrl) && !distinct.has(item.sourceUrl)) distinct.set(item.sourceUrl, item);
+    for (const item of found) {
+      if (!distinct.has(item.sourceUrl)) distinct.set(item.sourceUrl, item);
     }
     const candidates = [...distinct.values()]
       .sort((a,b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt) || a.project.localeCompare(b.project))
       .slice(0, history ? 3 : 2);
-    if (!candidates.length && available.length < reads.length) {
+    if (!candidates.length && (limited || available.length < reads.length)) {
       fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法核对部分官方发行源，稍后继续本次任务。');
     }
     // An empty read is transient. A restart should poll again, while a partially

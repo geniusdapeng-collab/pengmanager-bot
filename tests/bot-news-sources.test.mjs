@@ -134,6 +134,9 @@ const publicRequest = { ...request, task: publicTask, mandate: { ...scope, objec
 const previousRelease = release(project, { tag_name: 'v2.6.0', published_at: '2026-01-10T01:02:00Z',
   html_url: 'https://github.com/' + project + '/releases/tag/v2.6.0' });
 const history = 'https://api.github.com/repos/' + project + '/releases?per_page=8';
+const shortHistory = history.replace(/8$/u, '2');
+const latest = history.replace(/\?per_page=8$/u, '/latest');
+const overlarge = () => new Response(new Uint8Array(2_000_001));
 
 test('a single-repository public occurrence falls back to one in-scope recent release after a denied source', async t => {
   const attempts = [];
@@ -172,8 +175,53 @@ test('public no-new-material is distinct from upstream failure and can be re-pol
   });
   availability = 'offline'; at += 30 * 60_000;
   await assert.rejects(read(publicRequest), { code: 'BOT_NEWS_SOURCES_UNAVAILABLE' });
-  availability = 'ready'; at += 30 * 60_000;
+  availability = 'ready'; at += 30_000;
   assert.equal((await read(publicRequest))[0].sourceUrl, release().html_url);
+});
+
+test('an oversized history falls back to the bounded short history and still requires an approved same-repo source', async t => {
+  const calls = [];
+  const { read } = reader(t, { usedUrls: () => new Set([release().html_url]), fetchImpl: async url => {
+    calls.push(url);
+    if (url === history) return overlarge();
+    assert.equal(url, shortHistory);
+    return Response.json([release(), previousRelease, release('example/unapproved')]);
+  } });
+  assert.equal((await read(publicRequest))[0].sourceUrl, previousRelease.html_url);
+  assert.deepEqual(calls, [history, shortHistory]);
+});
+
+test('a limited history uses the same-repo latest stable when its short page cannot supply an unused release', async t => {
+  for (const short of [overlarge, () => Response.json([release(project, { prerelease: true })])]) {
+    const calls = [];
+    const { read } = reader(t, { fetchImpl: async url => {
+      calls.push(url);
+      if (url === history) return overlarge();
+      if (url === shortHistory) return short();
+      assert.equal(url, latest);
+      return Response.json(release());
+    } });
+    assert.equal((await read(publicRequest))[0].sourceUrl, release().html_url);
+    assert.deepEqual(calls, [history, shortHistory, latest]);
+  }
+});
+
+test('rate-limited or incomplete history stays unavailable and repeated failures are not cached as success', async t => {
+  const calls = [];
+  let available = false;
+  const { read } = reader(t, { usedUrls: () => new Set([release().html_url]), fetchImpl: async url => {
+    calls.push(url);
+    if (!available) return new Response(null, { status: 429 });
+    if (url === history) return overlarge();
+    if (url === shortHistory) return Response.json([release()]);
+    assert.equal(url, latest);
+    return Response.json(release());
+  } });
+  await assert.rejects(read(publicRequest), { code: 'BOT_NEWS_SOURCES_UNAVAILABLE' });
+  assert.deepEqual(calls, [history]);
+  available = true;
+  await assert.rejects(read(publicRequest), { code: 'BOT_NEWS_SOURCES_UNAVAILABLE' });
+  assert.deepEqual(calls, [history, history, shortHistory, latest]);
 });
 
 test('official release-cited pull context uses only anonymous same-repo merged API readback and freezes across restart', async t => {

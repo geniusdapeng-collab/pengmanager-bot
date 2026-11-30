@@ -25,7 +25,10 @@ export function quickTaskRequest(input) {
 
 function workModeFor(objective) {
   const text = objective.normalize('NFKC');
-  if (/(?:仅|只)(?:需要|要|做)?(?:研究|核查|核对|调研)|(?:不用|不要|无需|不必|别)(?:再)?(?:写|起草|出稿|撰写)|\b(?:research only|do not write|no draft)\b/iu.test(text)) return 'research_only';
+  const onlyResearch = /(?:仅|只)(?:需要|要|做)?(?:研究|核查|核对|调研)|\b(?:research only|do not write|no draft)\b/iu;
+  // 分别写 specifies how to write. 部分别写 may contain the separate instruction 别写.
+  const noWriting = /(?:不用|不要|无需|不必|(?<!分)别|(?<=部分)别)(?:再)?(?:写|起草|出稿|撰写)/u;
+  if (onlyResearch.test(text) || noWriting.test(text)) return 'research_only';
   const writing = /写(?:一|份|篇|封|个|稿|文案)|起草|撰写|出稿|整理成文|(?:写|生成|编制|整理|提供|交付|输出|给|做|要)[^。！？；]{0,45}(?:文案|草稿|短文|稿件|简报|快报|日报|摘要|报告|策划案|文章)|\b(?:write|draft|compose|summari[sz]e)\b|\b(?:give|create|prepare|produce)\b.{0,32}\b(?:summary|briefing|report)\b/iu;
   return writing.test(text) ? 'draft_only' : 'research_only';
 }

@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createBotCore } from "../src/bot/core.mjs";
+import { BotError } from "../src/bot/core-store.mjs";
 import { digest, openIntentJournal, privateDirectory } from "../src/bot/files.mjs";
 import { createMeter } from "../src/bot/meter.mjs";
 import { quotaReservation, taskProviderQuota } from "../src/bot/provider-quota.mjs";
@@ -105,6 +106,44 @@ test("the final transport cannot use a higher quote after losing or changing its
   });
   assert.equal(calls.length, 0);
   assert.equal(core.listCosts(owner).length, 0);
+});
+
+test("a stale mandate revision is a known local refusal and the same transport error stays unknown", async t => {
+  const { first, second, calls, core, owner, meter, send } = setup(t);
+  core.renewMandate(first.mandateId, { expectedRevision:1, idempotencyKey:"replace-model-authorization",
+    mandate:{ objective:"Review a different authorized article" } }, owner);
+  await assert.rejects(send(meter(undefined), first, "The original research request."), {
+    code:"COST_AUTHORIZATION_STALE", status:409, unknown:false,
+    attempts:[{ attempt:1, code:"COST_AUTHORIZATION_STALE", dispatched:false, unknown:false, retryable:false }],
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(core.listCosts(owner), []);
+
+  const ambiguous = meter(undefined, () => { throw new BotError(409, "COST_AUTHORIZATION_STALE", "Transport lost the response."); });
+  await assert.rejects(send(ambiguous, second, "The replacement research request."), { code:"MODEL_NETWORK_UNKNOWN", unknown:true });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(core.listCosts(owner).map(cost => cost.state), ["unknown"]);
+});
+
+test("mandate authority lost after reservation is reported before provider dispatch", async t => {
+  const { first, calls, core, owner, worker, meter, send } = setup(t);
+  const reserveCost = core.reserveCost;
+  core.reserveCost = (...args) => {
+    const cost = reserveCost(...args);
+    core.renewMandate(first.mandateId, { expectedRevision:1, idempotencyKey:"revision-after-reservation",
+      mandate:{ objective:"Review a different authorized article" } }, owner);
+    return cost;
+  };
+  await assert.rejects(send(meter(undefined), first, "The original research request."), {
+    code:"COST_AUTHORIZATION_STALE", status:409, unknown:false,
+    attempts:[{ attempt:1, code:"COST_AUTHORIZATION_STALE", dispatched:false, unknown:false, retryable:false }],
+  });
+  assert.deepEqual(calls, []);
+  const [reservation] = core.listCosts(owner);
+  assert.equal(reservation.state, "reserved");
+  assert.equal(reservation.dispatchedAt, undefined);
+  core.report({ id:first.id, epoch:first.epoch, status:"failed", output:{ code:"COST_AUTHORIZATION_STALE" } }, worker);
+  assert.deepEqual(core.listCosts(owner).map(cost => cost.state), ["released"]);
 });
 
 test("total tokens reserve the actual request ceiling; unknown sends prevent later dispatch after reopening the meter", async t => {
