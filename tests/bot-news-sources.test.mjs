@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNewsFactReader, releaseCandidate } from '../src/bot/news-sources.mjs';
+import { createNewsFactReader, deliveredNewsUrls, releaseCandidate } from '../src/bot/news-sources.mjs';
 import { digest } from '../src/bot/files.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
 
@@ -126,4 +126,102 @@ test('the publication destination in an intent never becomes a source or widens 
   const [fact] = await r.read({...request, mandate});
   assert.equal(fact.project, 'langfuse/langfuse');
   assert.deepEqual(r.calls, ['https://api.github.com/repos/langfuse/langfuse/releases/latest']);
+});
+
+const siteOutcome = { id: 'requested-publication', outcome: 'public' };
+const publicTask = { ...task, requiredOutcomes: [...requiredOutcomes, siteOutcome] };
+const publicRequest = { ...request, task: publicTask, mandate: { ...scope, objective: 'AI BOT 日报，只根据 ' + project } };
+const previousRelease = release(project, { tag_name: 'v2.6.0', published_at: '2026-01-10T01:02:00Z',
+  html_url: 'https://github.com/' + project + '/releases/tag/v2.6.0' });
+const history = 'https://api.github.com/repos/' + project + '/releases?per_page=8';
+
+test('a single-repository public occurrence falls back to one in-scope recent release after a denied source', async t => {
+  const attempts = [];
+  const { options } = reader(t, { fetchImpl: async url => {
+    assert.equal(url, history);
+    return Response.json([previousRelease, release(), release(project, { prerelease: true, tag_name: 'beta' })]);
+  } });
+  const installed = { ...options, register: async (candidate, review) => {
+    attempts.push(candidate.version);
+    if (candidate.version === 'v2.7.0') throw Object.assign(new Error('Missing evidence'), { code: 'AI_APPROVAL_NEEDS_EVIDENCE' });
+    return options.register(candidate, review);
+  } };
+  const [fact] = await createNewsFactReader(installed)(publicRequest);
+  assert.deepEqual(attempts, ['v2.7.0', 'v2.6.0']);
+  assert.equal(fact.sourceUrl, previousRelease.html_url);
+  const denied = createNewsFactReader({ ...installed, register() {
+    throw Object.assign(new Error('Rejected'), { code: 'AI_APPROVAL_REJECTED' });
+  } });
+  await assert.rejects(denied(publicRequest), {
+    code: 'NEWS_SOURCE_REVIEW_REQUIRED',
+    details: { sourceStatus: { reason: 'review_required', candidateCount: 2, reviewRejected: 2, reviewNeedsEvidence: 0, readbackUnverified: 0 } },
+  });
+});
+
+test('public no-new-material is distinct from upstream failure and can be re-polled with the same occurrence', async t => {
+  let at = now;
+  let availability = 'empty';
+  const { read } = reader(t, { clock: () => at, fetchImpl: async url => {
+    assert.equal(url, history);
+    return availability === 'offline' ? new Response(null, { status: 503 })
+      : Response.json(availability === 'ready' ? [release()] : []);
+  } });
+  await assert.rejects(read(publicRequest), {
+    code: 'NEWS_SOURCE_NO_NEW_MATERIAL',
+    details: { sourceStatus: { reason: 'no_new_material', candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 } },
+  });
+  availability = 'offline'; at += 30 * 60_000;
+  await assert.rejects(read(publicRequest), { code: 'BOT_NEWS_SOURCES_UNAVAILABLE' });
+  availability = 'ready'; at += 30 * 60_000;
+  assert.equal((await read(publicRequest))[0].sourceUrl, release().html_url);
+});
+
+test('official release-cited pull context uses only anonymous same-repo merged API readback and freezes across restart', async t => {
+  const url = 'https://github.com/' + project + '/pull/12';
+  const endpoint = 'https://api.github.com/repos/' + project + '/pulls/12';
+  const postReleaseEndpoint = 'https://api.github.com/repos/' + project + '/pulls/17';
+  const title = 'Preserve the original answer';
+  const body = 'Replaying a saved run keeps the previously persisted answer.';
+  const fetched = [];
+  const { read, options } = reader(t, { fetchImpl: async (input, init) => {
+    fetched.push(input);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers.Authorization, undefined);
+    if (input === history) return Response.json([release(project, { body: [
+      '- chore: maintenance (#42)',
+      '- Preserve the original answer when a cancelled background run is resumed. (#12)',
+      '- An external discussion is at https://github.com/other/repo/pull/4',
+      '- A separate workflow was enhanced in https://github.com/' + project + '/pull/17',
+    ].join('\n') })]);
+    const pr = { url: endpoint, html_url: url, number: 12, merged: true, merged_at: previousRelease.published_at,
+      base: { repo: { full_name: project } }, title, body: '\r\n' + body + '\r\n' };
+    if (input === endpoint) return Response.json(pr);
+    assert.equal(input, postReleaseEndpoint);
+    return Response.json({ ...pr, url: input, html_url: url.replace('/12', '/17'), number: 17, merged_at: new Date(now).toISOString() });
+  } });
+  const [fact] = await read(publicRequest);
+  assert.deepEqual(fact.editorialContext, [{ url, title, body, mergedAt: new Date(previousRelease.published_at).toISOString(),
+    digest: digest(title + '\n\n' + body) }]);
+  assert.deepEqual(fetched, [history, endpoint, postReleaseEndpoint]);
+  const restored = createNewsFactReader({ ...options, fetchImpl: () => assert.fail('unexpected repeated network read') });
+  assert.deepEqual((await restored(publicRequest))[0].editorialContext, fact.editorialContext);
+});
+
+test('public usage retains verified and unresolved publications, and releases settled denials for a later occurrence', () => {
+  const previous = (id, state, code, extras = {}, outcomes = publicTask.requiredOutcomes) => ({
+    id, state, requiredOutcomes: outcomes, createdAt: now - 1000, steps: [
+      { output: { code, newsBrief: { sources: [{ url: id }] }, ...extras } },
+    ],
+  });
+  const prior = [
+    previous('verified', 'succeeded', undefined, { newsPublication: { state: 'public_verified' } }),
+    previous('folder-queued', 'queued'), previous('expired-readback', 'expired', 'NEWS_SITE_READBACK_PENDING'),
+    previous('blocked', 'waiting_input', 'NEWS_SITE_REVIEW_BLOCKED'),
+    previous('held-for-edit', 'waiting_input', 'NEWS_EDITORIAL_REVIEW_REQUIRED'),
+    previous('private', 'succeeded', undefined, {}, requiredOutcomes),
+  ];
+  const core = { listTasks: () => prior, getTask: id => prior.find(row => row.id === id) };
+  assert.deepEqual([...deliveredNewsUrls(core, {}, scope, publicTask, now)], ['verified', 'folder-queued', 'expired-readback']);
+  assert.deepEqual([...deliveredNewsUrls(core, {}, scope, task, now)], prior.map(row => row.id));
 });

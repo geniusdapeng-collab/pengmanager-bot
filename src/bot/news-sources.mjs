@@ -5,14 +5,17 @@ import { hashText } from '../domain/hash.mjs';
 import { scanSensitiveText } from '../domain/policy.mjs';
 import { boundedFeedJson, identifySourceCandidate } from './sources.mjs';
 
-// Only the publishers' release APIs are read. User text and links inside a release
-// never become a fetch target, a trust grant or a source of publication authority.
+// Outbound targets are built from the repository catalog and strict GitHub
+// identifiers. Supplemental PR context never expands publication authority.
 const PROJECTS = [
   'anthropics/claude-code', 'google/adk-python', 'github/copilot-cli', 'huggingface/transformers',
   'langchain-ai/deepagents', 'langchain-ai/langgraph', 'langfuse/langfuse', 'ollama/ollama',
   'openai/codex', 'openai/openai-agents-python', 'open-webui/open-webui', 'pydantic/pydantic-ai',
 ];
 const TAG = /^[A-Za-z0-9][A-Za-z0-9._+=-]{0,95}$/u;
+const publicNewsTask = task => task.requiredOutcomes?.some(outcome => outcome.outcome === 'public');
+const PUBLIC_RECEIPT_OPEN = new Set(['NEWS_SITE_RECEIPT_PENDING', 'NEWS_SITE_GRANT_REQUIRED', 'NEWS_SITE_READBACK_PENDING',
+  'NEWS_SITE_COST_RECEIPT_REQUIRED', 'NEWS_SITE_RECEIPT_MISMATCH']);
 
 function selectedProjects(objective = '') {
   const selected = new Set();
@@ -134,50 +137,122 @@ export function deliveredNewsUrls(core, ctx, mandate, task, now) {
   for (const previous of core.listTasks({ mandateId: mandate.id }, ctx)) {
     if (previous.id === task.id || previous.createdAt < now - WEEK - DAY) continue;
     for (const step of core.getTask(previous.id, ctx).steps) {
+      if (publicNewsTask(task)) {
+        const code = step.output?.code;
+        const verified = step.output?.newsPublication?.state === 'public_verified';
+        const inFlight = ['queued', 'running', 'needs_reconcile'].includes(previous.state);
+        // A settled site rejection leaves the material eligible for a later
+        // occurrence. Preserve both verified uses and unsettled submissions.
+        if (!verified && (!publicNewsTask(previous) || code === 'NEWS_SITE_REVIEW_BLOCKED' ||
+            (!inFlight && !PUBLIC_RECEIPT_OPEN.has(code)))) continue;
+      }
       for (const source of step.output?.newsBrief?.sources ?? []) urls.add(source.url);
     }
   }
   return urls;
 }
 
+function releasePullNumbers(fact) {
+  const numbers = new Set();
+  const prefix = 'https://github.com/' + fact.project + '/pull/';
+  for (const line of fact.reviewedSource.excerpt.split('\n')) {
+    if (/^\s*(?:[-*+]\s+)?(?:release|chore)(?:\b|\()/iu.test(line)) continue;
+    for (const tail of line.split(prefix).slice(1)) {
+      const linked = /^([1-9]\d{0,8})(?=$|[)\]\s>.,])/u.exec(tail)?.[1];
+      if (linked) numbers.add(Number(linked));
+      if (numbers.size === 2) break;
+    }
+    if (numbers.size === 2) break;
+    const relative = /\(#([1-9]\d{0,8})\)\s*$/u.exec(line)?.[1];
+    if (relative) numbers.add(Number(relative));
+    if (numbers.size === 2) break;
+  }
+  return [...numbers];
+}
+
+async function mergedReleaseDetails(fact, fetchImpl) {
+  if (!PROJECTS.includes(fact.project)) return [];
+  const details = await Promise.all(releasePullNumbers(fact).map(async number => {
+    const endpoint = 'https://api.github.com/repos/' + fact.project + '/pulls/' + number;
+    const url = 'https://github.com/' + fact.project + '/pull/' + number;
+    try {
+      const pull = await readRelease(endpoint, fetchImpl);
+      const mergedAt = Date.parse(pull.merged_at);
+      const title = typeof pull.title === 'string' ? pull.title.replaceAll('\r\n', '\n').trim().slice(0, 200) : '';
+      const body = typeof pull.body === 'string' ? pull.body.replaceAll('\r\n', '\n').trim().slice(0, 3500) : '';
+      if (pull.url !== endpoint || pull.html_url !== url || pull.number !== number || pull.merged !== true ||
+          pull.base?.repo?.full_name !== fact.project || !Number.isFinite(mergedAt) ||
+          mergedAt > Date.parse(fact.publishedAt) || !title || !body || scanSensitiveText(title + '\n' + body).length) return null;
+      return { url, title, body, mergedAt: new Date(mergedAt).toISOString(), digest: digest(title + '\n\n' + body) };
+    } catch {
+      // A release remains independently verifiable if optional supplementary
+      // evidence is temporarily unavailable. Keep the model claims narrow.
+      return null;
+    }
+  }));
+  return details.filter(Boolean);
+}
+
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
   register, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
   const cache = new Map();
-  function pollRelease(project, at) {
-    const cached = cache.get(project);
+  function pollRelease(project, at, history = false) {
+    const entry = project + (history ? ':history' : ':latest');
+    const cached = cache.get(entry);
     if (cached && at - cached.startedAt < 15 * 60_000) return cached.read;
     const read = (async () => {
-      const response = await fetchImpl(`https://api.github.com/repos/${project}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PengManager-BOT' },
-        redirect: 'error', signal: AbortSignal.timeout(10000),
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error('Release source returned HTTP ' + response.status);
-      }
-      return releaseCandidate(project, await boundedFeedJson(response), at);
+      const path = history ? '?per_page=8' : '/latest';
+      const response = await readRelease(`https://api.github.com/repos/${project}/releases${path}`, fetchImpl);
+      if (history && !Array.isArray(response)) fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '官方发行列表不可用。');
+      const releases = history ? response.slice(0, 8) : [response];
+      return releases.map(release => releaseCandidate(project, release, at)).filter(Boolean);
     })();
-    cache.set(project, { startedAt: at, read });
+    cache.set(entry, { startedAt: at, read });
     return read;
   }
 
-  async function select(task, mandate, projects, at) {
+  async function select(task, mandate, projects, at, allowAlternatives) {
     const key = digest(JSON.stringify([mandate.id, task.id]));
     const frozen = readRecord(join(directory, key + '.json'));
     if (frozen) return frozen;
     const used = usedUrls(mandate, task, at);
-    const reads = await Promise.allSettled(projects.map(project => pollRelease(project, at)));
+    // Each single-repository public column uses a bounded recent release
+    // reservoir. A scoped claim request and internal briefs retain the prior
+    // exact-latest policy. No alternate repo is inferred from a linked PR.
+    const history = allowAlternatives && projects.length === 1;
+    const reads = await Promise.allSettled(projects.map(project => pollRelease(project, at, history)));
     const available = reads.filter(read => read.status === 'fulfilled');
-    const candidates = available.map(row => row.value).filter(item => item && !used.has(item.sourceUrl))
+    const distinct = new Map();
+    for (const item of available.flatMap(row => row.value)) {
+      if (!used.has(item.sourceUrl) && !distinct.has(item.sourceUrl)) distinct.set(item.sourceUrl, item);
+    }
+    const candidates = [...distinct.values()]
       .sort((a,b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt) || a.project.localeCompare(b.project))
-      .slice(0, 2);
-    if (!candidates.length && available.length < projects.length) {
+      .slice(0, history ? 3 : 2);
+    if (!candidates.length && available.length < reads.length) {
       fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '暂时无法核对部分官方发行源，稍后继续本次任务。');
     }
     // An empty read is transient. A restart should poll again, while a partially
     // reviewed selection must keep the original source text and cost identity.
     if (!candidates.length) return { candidates };
     return putRecord(directory, key, { mandateId: mandate.id, taskId: task.id, candidates });
+  }
+
+  async function editorialContextFor({ mandate, task, facts }) {
+    if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id ||
+        mandate.state !== 'active' || !matchesContract(mandate) || !publicNewsTask(task)) return facts;
+    const maximumPerFact = facts.length === 1 ? 2 : 1;
+    return Promise.all(facts.map(async (fact, index) => {
+      if (fact.privateSourceScope || !fact.reviewedSource) return fact;
+      if (index >= 2) return fact;
+      const key = 'editorial-' + digest(JSON.stringify([mandate.id, task.id, fact.claimId, fact.sourceDigest]));
+      let frozen = readRecord(join(directory, key + '.json'));
+      if (!frozen) {
+        const editorialContext = await mergedReleaseDetails(fact, fetchImpl);
+        frozen = putRecord(directory, key, { editorialContext });
+      }
+      return frozen.editorialContext.length ? { ...fact, editorialContext: frozen.editorialContext.slice(0, maximumPerFact) } : fact;
+    }));
   }
 
   const read = async ({ mandate, task, runReview }) => {
@@ -212,11 +287,16 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     }
     const privateDraft = mandate.workMode === 'draft_only';
     if (privateDraft && !privateFacts) unavailable();
-    const { candidates } = await select(task, mandate, projects, clock());
+    const publicTask = publicNewsTask(task);
+    const { candidates } = await select(task, mandate, projects, clock(), publicTask && !allowedIds.size);
+    const sourceStatus = { candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 };
     const facts = [];
+    const represented = new Set();
     for (const c of candidates.filter(c => projects.includes(c.project) && isFresh(c.publishedAt, clock()))) {
+      if (represented.has(c.project)) continue;
       const identity = identifySourceCandidate(c);
       if (allowedIds.size && !allowedIds.has(identity.id)) continue;
+      sourceStatus.candidateCount++;
       let approved;
       try {
         if (privateDraft && !allowedIds.size) {
@@ -229,20 +309,38 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
         approved = privateDraft ? { claimId: identity.id, sourceDigest: identity.sourceDigest } : await register(c, runReview);
       }
       catch (error) {
-        if (['AI_APPROVAL_NEEDS_EVIDENCE','AI_APPROVAL_REJECTED'].includes(error.code)) continue;
+        if (error.code === 'AI_APPROVAL_NEEDS_EVIDENCE' || error.code === 'AI_APPROVAL_REJECTED') {
+          sourceStatus[error.code === 'AI_APPROVAL_REJECTED' ? 'reviewRejected' : 'reviewNeedsEvidence']++;
+          continue;
+        }
         throw error;
       }
-      if (approved?.claimId !== identity.id || approved.sourceDigest !== identity.sourceDigest) continue;
+      if (approved?.claimId !== identity.id || approved.sourceDigest !== identity.sourceDigest) {
+        sourceStatus.readbackUnverified++;
+        continue;
+      }
       const [fact] = await resolveClaims([approved.claimId]);
       if (fact?.state !== 'approved' || fact.claimId !== approved.claimId || fact.sourceUrl !== c.sourceUrl ||
           fact.text !== c.text || fact.reviewedSource?.sha256 !== digest(c.sourceExcerpt) ||
           fact.reviewedSource.excerpt !== c.sourceExcerpt || fact.reviewedSource.claimId !== approved.claimId ||
-          fact.reviewedSource.registeredClaimUrl !== c.sourceUrl || !/^[a-f0-9]{64}$/u.test(fact.reviewedSource.claimSourceReview?.hash ?? '')) continue;
+          fact.reviewedSource.registeredClaimUrl !== c.sourceUrl || !/^[a-f0-9]{64}$/u.test(fact.reviewedSource.claimSourceReview?.hash ?? '')) {
+        sourceStatus.readbackUnverified++;
+        continue;
+      }
       facts.push({ ...fact, project: c.project, version: c.version, publishedAt: c.publishedAt, sourceDigest: approved.sourceDigest });
+      represented.add(c.project);
     }
     if (allowedIds.size && !facts.length) unavailable();
-    return facts;
+    if (publicTask && !facts.length) {
+      const reason = sourceStatus.candidateCount ? 'review_required' : 'no_new_material';
+      const needsReview = reason === 'review_required';
+      fail(needsReview ? 422 : 503, needsReview ? 'NEWS_SOURCE_REVIEW_REQUIRED' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
+        needsReview ? '已有官方材料，事实审核或证据回读未通过。' : '当前没有范围内尚未使用的正式发行材料。',
+        { sourceStatus: { reason, ...sourceStatus } });
+    }
+    return editorialContextFor({ mandate, task, facts });
   };
+  read.editorialContextFor = editorialContextFor;
   read.resolvePrivate = async request => {
     if (mode !== 'real' || !privateFacts || !matchesContract(request.mandate)) return null;
     return privateFacts.resolve(request);
