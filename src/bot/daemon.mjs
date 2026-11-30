@@ -53,7 +53,17 @@ export function createNotificationDelivery({ core, ctx, mode, url, token, fetchI
 
 export function createDaemon({ core, operations, sources, ctx, meter, notify, tickMs = 2500, logger = console, runStep = runBotStep }) {
   const suffix = randomUUID().slice(0, 8);
-  const actors = ["worker", "reviewer", "connector"].map(role => ({ ...ctx, role, actorId: role + "-" + suffix }));
+  const workers = ["worker", "reviewer", "connector"].map(role => ({
+    actor: { ...ctx, role, actorId: role + "-" + suffix }, claim: {},
+  }));
+  // Independent daily news mandates can overlap remote calls while the
+  // original worker, reviewer and connector retain their normal capabilities.
+  if (operations.mode === "real") {
+    for (const slot of [1, 2]) workers.push({
+      actor: { ...ctx, role: "worker", actorId: "news-worker-" + slot + "-" + suffix },
+      claim: { kinds: ["discover"], newsOnly: true },
+    });
+  }
   const running = new Map();
   let timer;
   let closing = false;
@@ -65,8 +75,8 @@ export function createDaemon({ core, operations, sources, ctx, meter, notify, ti
     }).finally(() => running.delete(key));
     running.set(key, result);
   }
-  async function work(actor) {
-    const step = core.claim({ leaseMs: 90000 }, actor);
+  async function work({ actor, claim }) {
+    const step = core.claim({ leaseMs: 90000, ...claim }, actor);
     if (!step) return;
     const renew = setInterval(() => {
       try { core.heartbeat({ id: step.id, epoch: step.epoch, leaseMs: 90000 }, actor); }
@@ -80,7 +90,7 @@ export function createDaemon({ core, operations, sources, ctx, meter, notify, ti
     launch("schedule", () => { core.tick(ctx); lastTick = Date.now(); });
     launch("sources", sources.poll);
     launch("notify", notify);
-    for (const actor of actors) launch(actor.role, () => work(actor));
+    for (const worker of workers) launch(worker.actor.actorId, () => work(worker));
   }
   return {
     health() { return { ready: !closing && lastTick > 0 && Date.now() - lastTick <= Math.max(15000, 4*tickMs), lastTick }; },
