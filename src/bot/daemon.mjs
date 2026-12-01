@@ -108,7 +108,8 @@ export function registrationFromFeeds({ sources, app, approval }) {
   };
 }
 
-export async function approveSourceCandidate({ app, approval, candidate: c, runReview }) {
+export async function approveSourceCandidate({ app, approval, candidate: c, runReview,
+  reviewCandidate = input => runReview(input, request => approval.review(request ?? input)) }) {
   const identity = identifySourceCandidate(c);
   if (!identity || !c.text || !c.sourceExcerpt) return null;
   const { id, sourceDigest } = identity;
@@ -120,11 +121,8 @@ export async function approveSourceCandidate({ app, approval, candidate: c, runR
       if (!state.claims.some(row => row.id === id)) state.claims.push(candidate);
     });
   }
-  const review = {
-    review: input => runReview(input, request => approval.review(request ?? input)),
-  };
   const row = await app.service.approveClaim(id, { publicLevel: "approved_public", sourceExcerpt: c.sourceExcerpt },
-    { actor: "bot-independent-fact-review", aiApproval: review });
+    { actor: "bot-independent-fact-review", aiApproval: { review: reviewCandidate } });
   if (row.state !== "approved" || !row.aiReview) return null;
   return { claimId: id, sourceUrl: c.sourceUrl, sourceDigest };
 }

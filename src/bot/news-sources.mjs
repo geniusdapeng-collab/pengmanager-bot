@@ -195,7 +195,7 @@ async function mergedReleaseDetails(fact, fetchImpl) {
 }
 
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
-  register, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
+  register, registerPublic, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
   const cache = new Map();
   async function readCandidates(project, at, pageSize) {
     const path = pageSize ? '?per_page=' + pageSize : '/latest';
@@ -285,7 +285,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     }));
   }
 
-  const read = async ({ mandate, task, runReview }) => {
+  const read = async ({ mandate, task, step, auth, runReview }) => {
     const scope = mandate.trustScope;
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
         !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
@@ -318,6 +318,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     const privateDraft = mandate.workMode === 'draft_only';
     if (privateDraft && !privateFacts) unavailable();
     const publicTask = publicNewsTask(task);
+    const scopedPublicReview = registerPublic && publicTask && scope.newsSite && !allowedIds.size;
     const { candidates } = await select(task, mandate, projects, clock(), publicTask && !allowedIds.size);
     const sourceStatus = { candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 };
     const facts = [];
@@ -336,11 +337,18 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
         }
         // Signed claim IDs name existing public records. Reading a previously approved
         // row for an internal task requires no promotion or new public approval.
-        approved = privateDraft ? { claimId: identity.id, sourceDigest: identity.sourceDigest } : await register(c, runReview);
+        if (privateDraft) approved = { claimId: identity.id, sourceDigest: identity.sourceDigest };
+        else if (scopedPublicReview) {
+          approved = await registerPublic({ candidate: c, mandate, task, step, auth, runReview });
+        } else approved = await register(c, runReview);
       }
       catch (error) {
         if (error.code === 'AI_APPROVAL_NEEDS_EVIDENCE' || error.code === 'AI_APPROVAL_REJECTED') {
           sourceStatus[error.code === 'AI_APPROVAL_REJECTED' ? 'reviewRejected' : 'reviewNeedsEvidence']++;
+          continue;
+        }
+        if (scopedPublicReview && error.code === 'NEWS_COPY_REVIEW_SOURCE_CHANGED') {
+          sourceStatus.readbackUnverified++;
           continue;
         }
         throw error;

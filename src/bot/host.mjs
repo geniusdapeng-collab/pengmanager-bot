@@ -11,6 +11,7 @@ import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
 import { createNewsModelBalance, isOfficialNewsModelEndpoint } from "./news-model-balance.mjs";
 import { createNewsSubmission } from "./news-submission.mjs";
 import { createNewsFactReader, deliveredNewsUrls, readPinnedNewsMetadata } from "./news-sources.mjs";
+import { createPublicNewsRegistration } from "./news-public-facts.mjs";
 import { createPrivateNewsFacts } from "./news-scoped-facts.mjs";
 import { createSources } from "./sources.mjs";
 import { loadSettings } from "./settings.mjs";
@@ -88,6 +89,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
       matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered,
       privateFacts: createPrivateNewsFacts({ directory: privateDirectory(join(dataDir, "news-private-facts")), approval, readMetadata: readPinnedNewsMetadata }),
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
+      registerPublic: createPublicNewsRegistration({ app, approval, core, newsSite }),
       resolveClaims: ids => operations.native.resolveClaims(ids),
       usedUrls: (mandate, task, at) => deliveredNewsUrls(core, sys, mandate, task, at) });
     const newsModelBalance = real && apiKey && isOfficialNewsModelEndpoint(modelEndpoint)

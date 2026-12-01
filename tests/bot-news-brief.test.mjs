@@ -134,7 +134,15 @@ test('writer and independent copy review receive the same public evidence and lo
     assert.match(system, /先核对实际运行环境中的版本，再向官方发行与适用条件对照/u);
     assert.match(system, /严格小于不能写成小于等于/u);
     assert.match(system, /准确的中文用途名称[\s\S]+完整仓库身份通过已核验的来源链接和原引语展示/u);
+    assert.match(system, /只有实际用途相符才可称为“这套 Python 智能体开发工具包”/u);
+    assert.match(system, /有助于验证来源所述变化时才写示例。正文示例和操作卡各步须对应官方证据/u);
+    assert.match(system, /请维护者在适用版本的测试环境直接核验，缺少可观察记录时标待核实。下游处置规则须有明确来源/u);
+    assert.match(system, /同仓且发布说明已引用的已合并 PR/u);
   }
+  const [draftInput, reviewInput] = requests.map(request => JSON.parse(request.messages[1].content));
+  assert.deepEqual(draftInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt, excerpt }]);
+  assert.deepEqual(reviewInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt,
+    releaseBody: excerpt, heading: copy.sections[0].heading, body: copy.sections[0].body, points: copy.sections[0].points }]);
 });
 
 test('legacy brief remains verifiable, while a new signed article requires useful non-repeating copy and guide steps', () => {

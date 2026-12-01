@@ -100,14 +100,14 @@ test('source readback rejects changed releases or incomplete responses before th
 test('private copy and independent editing receive the accepted deliverables through the native model adapter', async t => {
   const objective = '每天关注 AI 工具的官方更新。只参考 https://github.com/openai/openai-agents-python 。为接手示例程序的同事编写内部简报，附出处和数据图。列出适用场景、版本依赖和一个最小验证动作；遇到未知字段写待核实。仅供内部使用。';
   const { fact, release, copy } = issue({ project:'openai/openai-agents-python' });
-  const scenes = [];
+  const requests = [];
   const model = { completeTask(request) {
     const [system, user] = request.messages;
     assert.equal(JSON.parse(user.content).objective, objective);
     assert.match(system.content, /逐项对照 objective/u);
     assert.match(system.content, /按委托要求标注待核实/u);
     assert.match(system.content, /区分已记录的结果与建议执行的验证/u);
-    scenes.push(request.scene);
+    requests.push([request.scene, hashText(JSON.stringify(request.messages))]);
     return { value:copy };
   } };
   const native = createNativeBotAdapter({ mode:'real', app:{ contentDirector:{ model:{ deepSeek:model } }, store:{},
@@ -126,7 +126,11 @@ test('private copy and independent editing receive the accepted deliverables thr
   await runBotStep(core, operations, core.claim({ taskId },worker),worker);
   const task = core.getTask(taskId,owner);
   assert.equal(task.state,'succeeded');
-  assert.deepEqual(scenes,['content.section','content.repair.copyedit']);
+  // Preserve the exact private writer and reviewer messages through public-only prompt changes.
+  assert.deepEqual(requests, [
+    ['content.section', '4e672369ead8637273c5d27cc4762f214e6ad7412c013b1e521e102b5626ca48'],
+    ['content.repair.copyedit', '6f9794e59705280cf0102a9c489304a7b1d1847abc5c9506ef0bf2aac2266909'],
+  ]);
   assert.equal(websiteEditionFor(task.steps[0].output.newsBrief),null);
 });
 
