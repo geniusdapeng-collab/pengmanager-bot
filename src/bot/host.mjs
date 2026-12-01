@@ -14,7 +14,7 @@ import { createNewsFactReader, deliveredNewsUrls, readPinnedNewsMetadata } from 
 import { createPublicNewsRegistration } from "./news-public-facts.mjs";
 import { createPrivateNewsFacts } from "./news-scoped-facts.mjs";
 import { createSources } from "./sources.mjs";
-import { loadSettings } from "./settings.mjs";
+import { loadSettings, publicNewsWorkerCount } from "./settings.mjs";
 import { createMeter } from "./meter.mjs";
 import { createDaemon, createNotificationDelivery, registrationFromFeeds, approveSourceCandidate } from "./daemon.mjs";
 import { openIntentJournal, privateDirectory, putRecord, readRecord } from "./files.mjs";
@@ -28,9 +28,35 @@ import { createAiApproval } from "../services/ai-approval.mjs";
 import { publicEditorialClaim } from "../domain/editorial.mjs";
 import { DEEPSEEK_OFFICIAL_BASE_URL, TEXT_PRIMARY_MODEL } from "../model-routing/registry.mjs";
 
+export function createBotTextModel({ apiKey, modelEndpoint, meter, publicNewsWorkers = 0 }) {
+  const createClient = () => new DeepSeekAdapter({ apiKey: apiKey || "unconfigured", baseUrl: modelEndpoint, fetchImpl: meter.fetch,
+    taskOutputCap: meter.maxOutputTokens, maxRetries: 0 });
+  const ordinary = createClient();
+  const publicClients = Array.from({ length: publicNewsWorkerCount(publicNewsWorkers) }, createClient);
+  if (!publicClients.length) return ordinary;
+  function selectedClient() {
+    const slot = meter.publicNewsSlot();
+    if (slot === undefined) return ordinary;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= publicClients.length) {
+      throw new Error("The public news model slot is outside the configured range.");
+    }
+    return publicClients[slot];
+  }
+  return {
+    get chatEndpoint() { return ordinary.chatEndpoint; },
+    prepareTask: request => selectedClient().prepareTask(request),
+    completeTask: request => selectedClient().completeTask(request),
+  };
+}
+
 export async function createBotHost({ env = process.env, settings = loadSettings(env), logger = console } = {}) {
   const { ctx, origin, port, dataDir, mode } = settings;
   const real = mode === "real";
+  const publicNewsWorkers = publicNewsWorkerCount(settings.publicNewsWorkers);
+  const newsOrigin = env.BOT_NEWS_SITE_ORIGIN ?? settings.newsSiteOrigin;
+  if (publicNewsWorkers && (!real || !newsOrigin)) {
+    throw new Error("publicNewsWorkers requires a configured real news site.");
+  }
   const sys = { ...ctx, role: "system", actorId: "scheduler" };
   const site = new URL(origin);
   const dataModePath = join(dataDir, "runtime-data-mode.json");
@@ -53,12 +79,18 @@ export async function createBotHost({ env = process.env, settings = loadSettings
   let checkGeo = () => ({ ready: false });
   let app, daemon, server, stopOnce, meter;
   const readProviderReceipt = id => readRecord(join(dataDir, "provider-receipts", id + ".json"));
-  const newsOrigin = env.BOT_NEWS_SITE_ORIGIN ?? settings.newsSiteOrigin;
   const newsSite = real && newsOrigin ? createNewsSubmission({
     directory: privateDirectory(join(dataDir, 'news-site')), origin: newsOrigin,
   }) : null;
   const core = createBotCore({ dbPath: join(dataDir, "bot.sqlite"), channels: catalog, mode, journal,
     readProviderReceipt, readNewsPublication: newsSite?.readVerified, readNewsOrder: newsSite?.readOrder,
+    ...(publicNewsWorkers ? { publicNewsSite: { origin: newsSite.origin, fingerprint(id) {
+      try { return newsSite.describe(id).fingerprint; }
+      catch {
+        logger.error?.("BOT news site signing identity unavailable");
+        return null;
+      }
+    } } } : {}),
     readTruncatedRevision: id => truncatedNativeRevision(app?.store.snapshot(["contentDirectorJobs", "contentDirectorSteps"]), id),
     providerQuotaFingerprint: id => settings.taskProviderQuota?.taskIds.includes(id) ? meter?.quotaFingerprint : null,
     recoveryMode: env.BOT_RECOVERY === "1", geoPreflight: scope => checkGeo(scope) });
@@ -71,8 +103,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
     meter = createMeter({ core, dataDir, pricing: settings.pricing, endpoint: modelEndpoint, mode,
       taskQuota: settings.taskProviderQuota });
     const apiKey = real ? env.BOT_MODEL_KEY : null;
-    const client = new DeepSeekAdapter({ apiKey: apiKey || "unconfigured", baseUrl: modelEndpoint, fetchImpl: meter.fetch,
-      taskOutputCap: meter.maxOutputTokens, maxRetries: 0 });
+    const client = createBotTextModel({ apiKey, modelEndpoint, meter, publicNewsWorkers });
     const approvalDir = privateDirectory(join(dataDir, "bot-review"));
     if (existsSync(join(approvalDir, "reviewer-public-key.json"))) throw new Error("Use a separate directory for external reviewer jobs with separate billing.");
     const approval = createAiApproval({ directory: approvalDir, origin, model: real && apiKey && meter.ready ? client : undefined });
@@ -148,7 +179,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
           const ready = daemon?.health().ready && core.health(sys).ready;
           res.writeHead(ready ? 200 : 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
           res.end(req.method === "HEAD" ? undefined : JSON.stringify({ service: "pengmanager-bot", ready: Boolean(ready),
-            taskProviderQuotaFingerprint: meter.quotaFingerprint })); return;
+            taskProviderQuotaFingerprint: meter.quotaFingerprint, publicNewsWorkers })); return;
         }
         if (url.pathname === "/" && ["GET","HEAD"].includes(req.method)) { res.writeHead(302, { Location: "/bot/" }).end(); return; }
         if (["GET","HEAD"].includes(req.method) && (/^\/(?:zh|en)(?:\/|$)/.test(url.pathname) ||
@@ -165,7 +196,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
       }
     });
     const notify = createNotificationDelivery({ core, ctx: sys, mode, url: settings.notificationUrl, token: env.BOT_NOTIFICATION_KEY });
-    daemon = createDaemon({ core, operations, sources, ctx: sys, meter, notify, logger });
+    daemon = createDaemon({ core, operations, sources, ctx: sys, meter, notify, publicNewsWorkers, logger });
     return {
       core, app, daemon, sources, operations, server, browser, ctx, sys, settings, meter, approval,
       async start() {

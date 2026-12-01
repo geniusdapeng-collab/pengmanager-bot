@@ -79,7 +79,8 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
     ready: Boolean(priceReady) && mode === "real",
     quotaFingerprint,
     maxOutputTokens: scene => scoped() ? sceneOutputCap(quota, scene) : undefined,
-    run: (step, auth, work) => active.run({ step, auth }, work),
+    run: (step, auth, work, publicNewsSlot) => active.run({ step, auth, publicNewsSlot }, work),
+    publicNewsSlot: () => active.getStore()?.publicNewsSlot,
     async fetch(url, options = {}, dispatch) {
       const ctx = active.getStore();
       if (mode !== "real" || !ctx || !priceReady) fail(409, "MODEL_COST_AUTHORIZATION_REQUIRED", "Set a priced provider profile and lease an authorized BOT task.");
@@ -123,6 +124,14 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
         }
         return quota ? admitProviderQuota(quota, hold, row, receipts) : undefined;
       } : undefined;
+      if (ctx.publicNewsSlot !== undefined) {
+        try {
+          core.authorizeNewsDiscovery({ id: step.id, epoch: step.epoch, requirePublicSite: true }, auth);
+        } catch (error) {
+          if (error instanceof BotError) throw new ModelAdmissionError(error);
+          throw error;
+        }
+      }
       const cost = requireCostAdmission(() => core.reserveCost({ id: step.id, epoch: step.epoch, requestKey,
         currency: pricing.currency, reservedMinor: reserve, provider: dest.origin, requestHash: tariffHash }, auth,
       admit, isSearch ? undefined : row => isReconciledModelRejection(row, receipts)));
@@ -149,7 +158,8 @@ export function createMeter({ core, dataDir, pricing, endpoint, mode, fetchImpl 
         return new Response(row.body, { status: 200, headers: { "Content-Type": "application/json" } });
       };
       if (saved) return restore(saved);
-      const permit = requireCostAdmission(() => core.markCostDispatched({ costId: cost.id, id: step.id, epoch: step.epoch }, auth));
+      const permit = requireCostAdmission(() => core.markCostDispatched({ costId: cost.id, id: step.id, epoch: step.epoch,
+        ...(ctx.publicNewsSlot === undefined ? {} : { publicNewsSlot: ctx.publicNewsSlot }) }, auth));
       if (!permit.execute) fail(409, "ORIGINAL_COST_RECONCILIATION_REQUIRED", "An earlier request needs its original provider receipt.");
       try {
         const response = await fetchImpl(url, { ...options, redirect: "error" });

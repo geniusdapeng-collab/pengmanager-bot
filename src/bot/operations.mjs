@@ -9,7 +9,7 @@ import { describeChannelExceptions, loadOperationsCatalog, planChannels } from '
 import { isPrivateNewsTask } from './news-scoped-facts.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
-import { buildNewsBrief, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, publicNewsEditorialIssues, websiteEditionFor } from './news-brief.mjs';
+import { buildNewsBrief, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, publicNewsEditorialIssues, publicNewsReaderReviewIssues, websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -264,9 +264,9 @@ function withEditorialContext(facts, previousIdentity) {
   return context.some(Boolean) ? [previousIdentity, context] : previousIdentity;
 }
 
-async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, facts, editorialNotes) {
+async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, { facts, editorialNotes, legacyReaderReview } = {}) {
   const native = operations.native;
-  if (operations.mode === 'fixture' && !native.reviewNewsNotes) return websiteEditionFor(brief);
+  if (operations.mode === 'fixture' && !native.reviewNewsNotes) return { edition:websiteEditionFor(brief) };
   if (!operations.modelReady || !native.reviewNewsNotes || !native.readNewsCopyReviewSources) {
     fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured copy editor must review the news before delivery.');
   }
@@ -285,8 +285,13 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
         await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
       }
     }
+    const readOriginalCopy = legacyReaderReview && operations.perRequestMetering ? (endpoint, wireSha256) => {
+      const requestKey = hash([step.id, endpoint, wireSha256]);
+      return core.listCosts(auth, mandate.id).findLast(row => row.stepId === step.id && row.requestKey === requestKey);
+    } : undefined;
     const review = await paidAction(core, operations, step, auth, 'news_copy_review',
       () => native.reviewNewsNotes({ objective:mandate.objective, brief, facts:sources,
+        ...(legacyReaderReview ? { legacyReaderReview:true, ...(readOriginalCopy ? { readOriginalCopy } : {}) } : {}),
         ...(editorialNotes ? { editorialNotes } : {}) }), { requestIdentity });
     return { sources, review };
   });
@@ -299,7 +304,7 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
       hashObject(edition.figure) !== hashObject(brief.privateSourceScope ? brief.figure : websiteEditionFor(brief).figure)) {
     fail(422, 'NEWS_EDITORIAL_REVIEW_REQUIRED', 'The copy edit must preserve the original supporting evidence.');
   }
-  return edition;
+  return { edition, ...(isPublicNewsBrief(edition) ? { readerIssues:publicNewsReaderReviewIssues(review.value.readerReview, sources) } : {}) };
 }
 
 function linkNewsEdition(revision, original) {
@@ -309,26 +314,40 @@ function linkNewsEdition(revision, original) {
   return { ...linked, digest:hashObject(linked) };
 }
 
+function newsReaderReviewOutput(edition, readerIssues, operations) {
+  if (operations.mode !== 'real' || !isPublicNewsBrief(edition)) return {};
+  return { newsReaderReview:{ digest:edition.digest, issues:readerIssues } };
+}
+
 async function checkNewsEdition(core, operations, step, auth, mandate, task, original, edition) {
-  const issues = publicNewsEditorialIssues(edition);
+  const structuralIssues = publicNewsEditorialIssues(edition);
+  const review = step.output?.newsReaderReview;
+  const readerIssues = review?.digest === edition.digest && Array.isArray(review.issues) ? review.issues : publicNewsReaderReviewIssues();
+  const issues = [...structuralIssues, ...readerIssues];
   if (!issues.length) return [];
   const recorded = step.output?.newsEditorialRepair;
   if (recorded?.revisedDigest) return issues;
   // Record the exact input before calling the metered editor. A lost lease
   // replays the same request/receipt, while an exhausted pass awaits input.
-  const repair = recorded ?? { inputDigest:edition.digest, issueCodes:issues };
+  // A pre-upgrade repair can add the reader checks before its request is pinned.
+  const legacy = recorded && !recorded.requestIdentity && !review &&
+    hashObject(recorded.issueCodes) === hashObject(structuralIssues);
+  const repair = legacy ? { ...recorded, issueCodes:issues } : recorded ?? { inputDigest:edition.digest, issueCodes:issues };
   if (repair.inputDigest !== edition.digest || hashObject(repair.issueCodes) !== hashObject(issues)) {
     fail(422, 'NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED', 'The saved editorial repair must resume its exact pre-publication edition.');
   }
   step.output = { ...step.output, newsEditorialRepair:repair };
   await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
-  const revised = await copyEditNewsBrief(core, operations, step, auth, mandate, task, edition, undefined, issues);
+  const { edition:revised, readerIssues:revisedIssues } = await copyEditNewsBrief(core, operations, step, auth, mandate, task, edition,
+    { editorialNotes:issues });
   const linked = linkNewsEdition(revised, original);
+  const finalEdition = linked ?? original;
+  const readerOutput = newsReaderReviewOutput(finalEdition, revisedIssues, operations);
   const { reviewedNewsEdition, ...saved } = step.output;
   step.output = { ...saved, ...(linked ? { reviewedNewsEdition:linked } : {}),
-    newsEditorialRepair:{ ...saved.newsEditorialRepair, revisedDigest:(linked ?? original).digest } };
+    ...readerOutput, newsEditorialRepair:{ ...saved.newsEditorialRepair, revisedDigest:finalEdition.digest } };
   await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
-  return publicNewsEditorialIssues(linked ?? original);
+  return [...publicNewsEditorialIssues(finalEdition), ...(readerOutput.newsReaderReview?.issues ?? publicNewsReaderReviewIssues())];
 }
 
 async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
@@ -342,6 +361,17 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
   let newsBrief = step.output?.newsBrief;
   let reviewedEdition = step.output?.reviewedNewsEdition;
   const signed = operations.newsSite?.readOrder(mandate.id, task.id);
+  const realPublic = operations.mode === 'real' && !privateSourceScope;
+  let readerReviewVersion = step.output?.newsReaderReviewVersion;
+  const hasOldBrief = isNewsBrief(step.output?.newsDraft) || isNewsBrief(newsBrief);
+  if (realPublic && !readerReviewVersion && !hasOldBrief &&
+      (step.epoch === 1 || !core.listCosts(auth, mandate.id).some(row => row.stepId === step.id))) {
+    readerReviewVersion = 1;
+    step.output = { ...step.output, newsReaderReviewVersion:readerReviewVersion };
+    await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+  }
+  const reviewVersion = () => readerReviewVersion === 1 ? { newsReaderReviewVersion:1 } : {};
+  const usesLegacyReview = () => realPublic && readerReviewVersion !== 1;
   if (!isNewsBrief(newsBrief)) {
     let draft = step.output?.newsDraft;
     let facts;
@@ -362,14 +392,19 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       const now = operations.clock();
       const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) }));
       const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
-        () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope }), { requestIdentity }));
+        () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope,
+          ...(usesLegacyReview() ? { legacyReaderReview:true } : {}) }), { requestIdentity }));
       draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope });
       if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
-      step.output = { newsDraft:draft };
+      // The writer can replay an old wire, then advance to the new copy editor
+      // because a job with no draft checkpoint never dispatched a copy edit.
+      if (realPublic) readerReviewVersion = 1;
+      step.output = { newsDraft:draft, ...reviewVersion() };
       await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
     }
-    newsBrief = await copyEditNewsBrief(core, operations, step, auth, mandate, task, draft, facts);
-    step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest };
+    const { edition, readerIssues } = await copyEditNewsBrief(core, operations, step, auth, mandate, task, draft, { facts, legacyReaderReview:usesLegacyReview() });
+    newsBrief = edition;
+    step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...reviewVersion(), ...newsReaderReviewOutput(newsBrief, readerIssues, operations) };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
   if (task.requiredOutcomes.some(goal => goal.outcome === 'public')) {
@@ -378,9 +413,10 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       // Once a signature exists the site will only accept its original bytes.
       if (!signed && step.output?.reviewedNewsDigest !== newsBrief.digest &&
           !(isNewsBrief(reviewedEdition) && reviewedEdition.originalDigest === newsBrief.digest)) {
-        const revised = await copyEditNewsBrief(core, operations, step, auth, mandate, task, newsBrief);
+        const { edition:revised, readerIssues } = await copyEditNewsBrief(core, operations, step, auth, mandate, task, newsBrief, { legacyReaderReview:usesLegacyReview() });
         reviewedEdition = linkNewsEdition(revised, newsBrief);
-        step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}) };
+        step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...reviewVersion(), ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}),
+          ...newsReaderReviewOutput(reviewedEdition ?? newsBrief, readerIssues, operations) };
         await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
       }
       if (!signed && operations.mode === 'real') {
@@ -394,8 +430,9 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       if (!isPublicNewsBrief(newsBrief) || !isPublicNewsBrief(edition)) {
         fail(422, 'NEWS_SITE_SCOPE_CHANGED', 'The website requires an edition with publicly eligible sources.');
       }
-      const output = { newsBrief, ...(step.output?.reviewedNewsDigest ? { reviewedNewsDigest:step.output.reviewedNewsDigest } : {}),
+      const output = { newsBrief, ...reviewVersion(), ...(step.output?.reviewedNewsDigest ? { reviewedNewsDigest:step.output.reviewedNewsDigest } : {}),
         ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}),
+        ...(step.output?.newsReaderReview ? { newsReaderReview:step.output.newsReaderReview } : {}),
         ...(step.output?.newsEditorialRepair ? { newsEditorialRepair:step.output.newsEditorialRepair } : {}) };
       const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
         reserve:async (orderHash,limitMinor) => {

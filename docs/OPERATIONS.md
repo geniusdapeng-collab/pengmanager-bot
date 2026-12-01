@@ -44,6 +44,8 @@ node scripts/bot-admin.mjs demo --port 4320
 
 需要给指定任务合计限量时，在 `taskProviderQuota` 或 `BOT_TASK_PROVIDER_QUOTA_FILE` 所指的独立 JSON 配置中设置 `taskIds`、`maxCalls`、`maxTotalTokens`、`maxOutputTokens`。最后一个值指定该组每次调用的输出上限。可选的 `sceneMaxOutputTokens` 把已登记的场景名映射到该组在该场景的输出上限。例如，完整文章初审用 `content.audit.article`，终审用 `quality.final`，签署决定用 `approval.decision`。服务逐笔按完整请求的输入上界和最终输出上限预留 token，完整回执按实结算。费用同时受已签委托约束。服务账户须能遍历配置文件的父目录并读取文件。启动后可在 `/healthz` 核对 `taskProviderQuotaFingerprint`。〔A〕 [配置读取](../src/bot/settings.mjs) · [准入与结算](../src/bot/provider-quota.mjs)
 
+已配置正式投稿站点的宿主可在同一 JSON 中设定 `"publicNewsWorkers": 2`，让两项已授权的官网每日资讯同时派发文本模型调用。每个席位同一时刻只有一个调用。普通内容和独立审核共用原来的单席位。配置接受 0 到 4 的整数，默认 0 沿用原调度方式。授权、排期、质量审核和原费用账本继续有效。按现有服务发布流程重启后，在 `/healthz` 核对 `publicNewsWorkers`。公开资讯实际派发对应的 `cost.dispatch_recorded` 事件和费用记录带有 `publicNewsSlot`，可用派发、结算时间核对请求是否重叠。恢复原配置或设为 0 后重启可恢复原调度。配置项只控制本宿主的内容与事实审核调用，GEO 和网站独立审核仍各自运行。[宿主配置](../src/bot/settings.mjs) · [派工](../src/bot/daemon.mjs)
+
 管理员密码和模型凭据分别进入宿主凭据库。样例以 systemd 受控凭据为例。
 
 ```bash

@@ -252,13 +252,16 @@ test('a legacy private brief links its separate public edition, while an already
         cost:{state:'settled',currency:'CNY',actualMinor:0,receiptRef:hashText('zero-fee-receipt')}};
       return {status:200,type:'application/json',body:JSON.stringify(receipt)};
     };
+    const mode = alreadySigned ? 'real' : 'fixture';
+    const journal = alreadySigned ? openIntentJournal(privateDirectory(join(directory,'journal')),
+      { primaryDirectory:directory, requireSeparateVolume:false }) : undefined;
     let site=createNewsSubmission({directory,origin,clock:()=>issueTime,send});
-    const core=createBotCore({clock:()=>issueTime,readNewsPublication:(...args)=>site.readVerified(...args),readNewsOrder:(...args)=>site.readOrder(...args)});
+    const core=createBotCore({mode,journal,clock:()=>issueTime,readNewsPublication:(...args)=>site.readVerified(...args),readNewsOrder:(...args)=>site.readOrder(...args)});
     t.after(core.close);
     const {mandateId,taskId}=core.createQuickTask({objective,requestId:'legacy-signed-'+alreadySigned},owner);
     const first=core.claim({taskId},worker);
     core.report({id:first.id,epoch:first.epoch,status:'waiting_input',
-      output:{newsBrief:legacy,code:'NEWS_PUBLICATION_TARGET_REQUIRED',dataMode:'fixture'}},worker);
+      output:{newsBrief:legacy,code:'NEWS_PUBLICATION_TARGET_REQUIRED',dataMode:mode}},worker);
     const key=site.describe(mandateId,true);
     core.configureNewsSite(mandateId,{origin,expectedRevision:1,idempotencyKey:'bind-fixture'},
       {origin,fingerprint:key.fingerprint,reviewLimitMinor:alreadySigned ? 0 : 120},owner);
@@ -271,13 +274,14 @@ test('a legacy private brief links its separate public edition, while an already
       assert.equal((await site.submit({mandate,task,brief:legacy,assertAuthorized:()=>{},availableMinor:0})).code,'NEWS_SITE_RECEIPT_PENDING');
       site=createNewsSubmission({directory,origin,clock:()=>issueTime,send});
     }
-    const ops=createBotOperations({clock:()=>issueTime,mode:'fixture',newsSite:site,
-      readNewsFacts:async()=>{calls++;return [fact];},native:{mode:'fixture',composeNewsNotes:async()=>{calls++;return {value:copy};}}});
+    const ops=createBotOperations({clock:()=>issueTime,mode,newsSite:site,
+      readNewsFacts:async()=>{calls++;return [fact];},native:{mode,composeNewsNotes:async()=>{calls++;return {value:copy};}}});
     await runBotStep(core,ops,core.claim({taskId},worker),worker);
     const task=core.getTask(taskId,owner), output=task.steps[0].output;
     assert.equal(task.state,'succeeded');
     assert.deepEqual(output.newsBrief,legacy);
     assert.equal(output.newsPublication.digest,edition.digest);
+    assert.equal(output.newsReaderReview,undefined);
     if (!alreadySigned) {
       assert.deepEqual(output.publicationEdition,edition);
       assert.equal(edition.originalDigest,legacy.digest);

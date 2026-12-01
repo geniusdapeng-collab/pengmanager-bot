@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { runBotStep } from "./operations.mjs";
+import { publicNewsWorkerCount } from "./settings.mjs";
 import { identifySourceCandidate } from "./sources.mjs";
 
 async function readReceiverReceipt(response) {
@@ -51,17 +52,21 @@ export function createNotificationDelivery({ core, ctx, mode, url, token, fetchI
   };
 }
 
-export function createDaemon({ core, operations, sources, ctx, meter, notify, tickMs = 2500, logger = console, runStep = runBotStep }) {
+export function createDaemon({ core, operations, sources, ctx, meter, notify, publicNewsWorkers = 0, tickMs = 2500, logger = console, runStep = runBotStep }) {
+  const dedicated = publicNewsWorkerCount(publicNewsWorkers);
+  if (dedicated && operations.mode !== "real") throw new Error("publicNewsWorkers requires real mode.");
   const suffix = randomUUID().slice(0, 8);
   const workers = ["worker", "reviewer", "connector"].map(role => ({
-    actor: { ...ctx, role, actorId: role + "-" + suffix }, claim: {},
+    actor: { ...ctx, role, actorId: role + "-" + suffix },
+    claim: dedicated && role === "worker" ? { newsLane: "ordinary" } : {},
   }));
   // Independent daily news mandates can overlap remote calls while the
   // original worker, reviewer and connector retain their normal capabilities.
   if (operations.mode === "real") {
-    for (const slot of [1, 2]) workers.push({
-      actor: { ...ctx, role: "worker", actorId: "news-worker-" + slot + "-" + suffix },
-      claim: { kinds: ["discover"], newsOnly: true },
+    for (let slot = 0; slot < (dedicated || 2); slot++) workers.push({
+      actor: { ...ctx, role: "worker", actorId: "news-worker-" + (slot + 1) + "-" + suffix },
+      claim: { kinds: ["discover"], ...(dedicated ? { newsLane: "public" } : { newsOnly: true }) },
+      publicNewsSlot: dedicated ? slot : undefined,
     });
   }
   const running = new Map();
@@ -75,14 +80,14 @@ export function createDaemon({ core, operations, sources, ctx, meter, notify, ti
     }).finally(() => running.delete(key));
     running.set(key, result);
   }
-  async function work({ actor, claim }) {
+  async function work({ actor, claim, publicNewsSlot }) {
     const step = core.claim({ leaseMs: 90000, ...claim }, actor);
     if (!step) return;
     const renew = setInterval(() => {
       try { core.heartbeat({ id: step.id, epoch: step.epoch, leaseMs: 90000 }, actor); }
       catch { clearInterval(renew); }
     }, 20000);
-    try { await meter.run(step, actor, () => runStep(core, operations, step, actor)); }
+    try { await meter.run(step, actor, () => runStep(core, operations, step, actor), publicNewsSlot); }
     finally { clearInterval(renew); }
   }
   function pulse() {
