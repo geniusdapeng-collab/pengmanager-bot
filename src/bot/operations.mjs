@@ -9,7 +9,9 @@ import { describeChannelExceptions, loadOperationsCatalog, planChannels } from '
 import { isPrivateNewsTask } from './news-scoped-facts.mjs';
 import { identifySourceCandidate } from './sources.mjs';
 import { NEWS_BRIEF_GOAL, PUBLICATION_GOAL, newsBriefContract } from './quick-task.mjs';
-import { buildNewsBrief, completePublicNewsQuotes, isNewsBrief, isPublicNewsBrief, newsSourceFitsScope, publicNewsEditorialIssues, publicNewsReaderReviewIssues, websiteEditionFor } from './news-brief.mjs';
+import { applyPublicNewsQuoteChoice, buildNewsBrief, completePublicNewsQuotes, isNewsBrief, isPublicNewsBrief,
+  newsSourceFitsScope, publicNewsEditorialIssues, publicNewsQuoteOptions, publicNewsReaderReviewIssues, publicNewsSelectedQuoteFacts,
+  websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
@@ -264,6 +266,67 @@ function withEditorialContext(facts, previousIdentity) {
   return context.some(Boolean) ? [previousIdentity, context] : previousIdentity;
 }
 
+function newsWriterEvidence(facts) {
+  return hashObject(facts.map(fact => [fact.claimId, fact.sourceDigest, fact.reviewedSource.sha256,
+    fact.reviewedSource.claimSourceReview.hash, fact.releaseBodyHash, fact.editorialContext ?? []]));
+}
+
+function newsWriterScopeChanged() {
+  fail(422, 'NEWS_EDITORIAL_WRITER_SCOPE_CHANGED', 'The staged public writer requires its original website authority, evidence and prepared request.');
+}
+
+function newsWriterAuthority(operations, mandate, task) {
+  const grant = mandate.trustScope.newsSite;
+  if (!grant || grant.origin !== operations.newsSite?.origin || !SHA.test(grant.fingerprint) ||
+      task.mandateId !== mandate.id || task.title !== mandate.objective || !/^schedule:\d+$/u.test(task.triggerKey) ||
+      !newsBriefContract(mandate)?.publicationRequested ||
+      !task.requiredOutcomes.some(goal => goal.outcome === 'public' && (!goal.channelId || goal.channelId === 'official-site')) ||
+      operations.newsSite.describe(mandate.id).fingerprint !== grant.fingerprint) newsWriterScopeChanged();
+  return hashObject([mandate.id, mandate.revision, mandate.objective, task.id, task.mandateRevision, task.title, task.triggerKey, grant]);
+}
+
+function assertNewsWriterAuthority(core, operations, step, auth) {
+  if (step.output?.newsWriterQuoteVersion !== 1) return;
+  const { mandate, task } = core.authorizeNewsDiscovery({ id:step.id, epoch:step.epoch }, auth);
+  if (step.output.newsWriterQuoteScope !== newsWriterAuthority(operations, mandate, task)) newsWriterScopeChanged();
+}
+
+function newsWriterQuotesRequired() {
+  fail(422, 'NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED', 'The selected public quote needs a complete, unambiguous official release item.');
+}
+
+async function writeNewsWithQuotes(core, operations, step, auth, mandate, facts, now) {
+  const { native } = operations;
+  const stored = step.output.newsWriterQuoteRequest;
+  assertNewsWriterAuthority(core, operations, step, auth);
+  const sources = await native.readNewsWriterSources({ facts, now });
+  const quoteOptions = publicNewsQuoteOptions(sources);
+  if (!quoteOptions) newsWriterQuotesRequired();
+  const sourceIdentity = newsWriterEvidence(sources);
+  if (stored !== undefined && (stored?.sourceIdentity !== sourceIdentity ||
+      !Number.isSafeInteger(stored.issuedAt) || stored.issuedAt > now)) newsWriterScopeChanged();
+  const prepared = await native.prepareNewsNotes({ objective:mandate.objective, facts:sources, quoteOptions });
+  if (typeof prepared?.endpoint !== 'string' || !prepared.endpoint || !SHA.test(prepared.wireSha256) ||
+      typeof prepared.execute !== 'function') newsWriterScopeChanged();
+  const identity = hashObject([1, step.output.newsWriterQuoteScope, step.id,
+    sourceIdentity, quoteOptions, prepared.endpoint, prepared.wireSha256]);
+  if (stored !== undefined) {
+    if (stored.identity !== identity) newsWriterScopeChanged();
+  } else {
+    step.output = { ...step.output, newsWriterQuoteRequest:{ identity, sourceIdentity, issuedAt:now } };
+    await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+  }
+  const result = await dispatchNewsModel(operations, () => {
+    assertNewsWriterAuthority(core, operations, step, auth);
+    return paidAction(core, operations, step, auth, 'news_brief_edit', () => prepared.execute(), { requestIdentity:identity });
+  });
+  const copy = applyPublicNewsQuoteChoice(result?.value, quoteOptions);
+  if (!copy) newsWriterQuotesRequired();
+  const selectedFacts = publicNewsSelectedQuoteFacts(sources, copy.sections.map(section => section.points[0]));
+  if (!selectedFacts) newsWriterQuotesRequired();
+  return { copy, selectedFacts, issuedAt:step.output.newsWriterQuoteRequest.issuedAt };
+}
+
 async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, { facts, editorialNotes, legacyReaderReview } = {}) {
   const native = operations.native;
   if (operations.mode === 'fixture' && !native.reviewNewsNotes) return { edition:websiteEditionFor(brief) };
@@ -271,17 +334,26 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
     fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured copy editor must review the news before delivery.');
   }
   const { sources, review, reviewedDraft } = await dispatchNewsModel(operations, async () => {
+    assertNewsWriterAuthority(core, operations, step, auth);
     const restored = facts ?? await restoreNewsFacts(operations, mandate, task, brief);
-    const sources = await native.readNewsCopyReviewSources({ brief, facts:restored });
+    const fullSources = await native.readNewsCopyReviewSources({ brief, facts:restored });
+    if (step.output?.newsWriterQuoteRequest !== undefined &&
+        step.output.newsWriterQuoteRequest?.sourceIdentity !== newsWriterEvidence(fullSources)) {
+      newsWriterScopeChanged();
+    }
     let reviewedDraft = brief;
     if (step.output?.newsQuoteContext === 'pending' && step.output.newsDraft?.digest === brief.digest && !editorialNotes) {
-      reviewedDraft = completePublicNewsQuotes(brief, sources);
+      reviewedDraft = completePublicNewsQuotes(brief, fullSources);
       if (!reviewedDraft) {
         fail(422, 'NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED', 'The selected public quote needs a complete, unambiguous official release item.');
       }
       step.output = { ...step.output, newsDraft:reviewedDraft, newsQuoteContext:'complete' };
       await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
     }
+    const sources = step.output?.newsWriterQuoteVersion === 1
+      ? publicNewsSelectedQuoteFacts(fullSources, reviewedDraft.sections.map(section => section.evidence.length === 1 ? section.evidence[0] : null))
+      : fullSources;
+    if (!sources) newsWriterQuotesRequired();
     const sourceIdentity = withEditorialContext(sources, [reviewedDraft.digest, sources.map(fact => fact.releaseBodyHash)]);
     const requestIdentity = hashObject(editorialNotes ? [sourceIdentity, editorialNotes] : sourceIdentity);
     if (editorialNotes) {
@@ -298,6 +370,7 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
       const requestKey = hash([step.id, endpoint, wireSha256]);
       return core.listCosts(auth, mandate.id).findLast(row => row.stepId === step.id && row.requestKey === requestKey);
     } : undefined;
+    assertNewsWriterAuthority(core, operations, step, auth);
     const review = await paidAction(core, operations, step, auth, 'news_copy_review',
       () => native.reviewNewsNotes({ objective:mandate.objective, brief:reviewedDraft, facts:sources,
         ...(legacyReaderReview ? { legacyReaderReview:true, ...(readOriginalCopy ? { readOriginalCopy } : {}) } : {}),
@@ -372,16 +445,26 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
   const signed = operations.newsSite?.readOrder(mandate.id, task.id);
   const realPublic = operations.mode === 'real' && !privateSourceScope;
   const publicOutcome = task.requiredOutcomes.some(goal => goal.outcome === 'public');
+  const quoteWriterAvailable = realPublic && publicOutcome && !signed && operations.perRequestMetering &&
+    /^schedule:\d+$/u.test(task.triggerKey) && Boolean(mandate.trustScope.newsSite && operations.newsSite) &&
+    typeof operations.native.readNewsWriterSources === 'function' && typeof operations.native.prepareNewsNotes === 'function';
   let readerReviewVersion = step.output?.newsReaderReviewVersion;
   const hasOldBrief = isNewsBrief(step.output?.newsDraft) || isNewsBrief(newsBrief);
-  if (realPublic && !readerReviewVersion && !hasOldBrief &&
-      (step.epoch === 1 || !core.listCosts(auth, mandate.id).some(row => row.stepId === step.id))) {
+  const hasPriorCost = () => core.listCosts(auth, mandate.id).some(row => row.stepId === step.id);
+  if (realPublic && !readerReviewVersion && !hasOldBrief && (step.epoch === 1 || !hasPriorCost())) {
+    const newWriter = quoteWriterAvailable && step.epoch === 1 && readerReviewVersion === undefined &&
+      step.output?.newsWriterQuoteVersion === undefined && step.output?.newsWriterQuoteScope === undefined &&
+      step.output?.newsWriterQuoteRequest === undefined && !hasPriorCost();
     readerReviewVersion = 1;
-    step.output = { ...step.output, newsReaderReviewVersion:readerReviewVersion };
+    step.output = { ...step.output, newsReaderReviewVersion:readerReviewVersion,
+      ...(newWriter ? { newsWriterQuoteVersion:1, newsWriterQuoteScope:newsWriterAuthority(operations, mandate, task) } : {}) };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
+  if (!signed) assertNewsWriterAuthority(core, operations, step, auth);
   const reviewVersion = () => ({
     ...(readerReviewVersion === 1 ? { newsReaderReviewVersion:1 } : {}),
+    ...(step.output?.newsWriterQuoteVersion === 1 ? { newsWriterQuoteVersion:1, newsWriterQuoteScope:step.output.newsWriterQuoteScope } : {}),
+    ...(step.output?.newsWriterQuoteRequest ? { newsWriterQuoteRequest:step.output.newsWriterQuoteRequest } : {}),
     ...(step.output?.newsQuoteContext ? { newsQuoteContext:step.output.newsQuoteContext } : {}),
   });
   const usesLegacyReview = () => realPublic && readerReviewVersion !== 1;
@@ -389,8 +472,15 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     let draft = step.output?.newsDraft;
     let facts;
     if (!isNewsBrief(draft)) {
+      const quoteVersion = step.output?.newsWriterQuoteVersion;
+      if ((quoteVersion !== undefined && (quoteVersion !== 1 || !quoteWriterAvailable)) ||
+          (step.output?.newsWriterQuoteRequest !== undefined && quoteVersion !== 1)) newsWriterScopeChanged();
       const reviewFact = chargeReview(core, operations, step, auth);
-      const runReview = (input, run) => dispatchNewsModel(operations, () => reviewFact(input, run));
+      const runReview = (input, run) => dispatchNewsModel(operations, () => {
+        if (step.output?.newsWriterQuoteRequest !== undefined) newsWriterScopeChanged();
+        assertNewsWriterAuthority(core, operations, step, auth);
+        return reviewFact(input, run);
+      });
       facts = await operations.readNewsFacts?.({ mandate, task, step, auth, runReview }) ?? [];
       if (!facts.length) return hold(core, step, auth, operations, {
         state:'retry', code:operations.mode === 'fixture' ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
@@ -398,16 +488,21 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
       if (!facts.every(fact => newsSourceFitsScope(fact, privateSourceScope))) {
         fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'The reviewed facts do not belong to this news task.');
       }
-      if (!operations.modelReady || !operations.native.composeNewsNotes) {
+      if (!operations.modelReady || (quoteVersion !== 1 && !operations.native.composeNewsNotes)) {
         return hold(core, step, auth, operations, { code: 'BOT_MODEL_UNCONFIGURED' });
       }
       const objective = mandate.objective;
       const now = operations.clock();
-      const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) }));
-      const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
-        () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope,
-          ...(usesLegacyReview() ? { legacyReaderReview:true } : {}) }), { requestIdentity }));
-      draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope, restorePublicQuoteDelimiters:realPublic && publicOutcome });
+      if (quoteVersion === 1) {
+        const { copy, selectedFacts, issuedAt } = await writeNewsWithQuotes(core, operations, step, auth, mandate, facts, now);
+        draft = buildNewsBrief({ facts:selectedFacts, now:issuedAt, copy });
+      } else {
+        const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) }));
+        const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
+          () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope,
+            ...(usesLegacyReview() ? { legacyReaderReview:true } : {}) }), { requestIdentity }));
+        draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope, restorePublicQuoteDelimiters:realPublic && publicOutcome });
+      }
       if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
       // The writer can replay an old wire, then advance to the new copy editor
       // because a job with no draft checkpoint never dispatched a copy edit.
@@ -458,6 +553,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}),
         ...(step.output?.newsReaderReview ? { newsReaderReview:step.output.newsReaderReview } : {}),
         ...(step.output?.newsEditorialRepair ? { newsEditorialRepair:step.output.newsEditorialRepair } : {}) };
+      if (!signed) assertNewsWriterAuthority(core, operations, step, auth);
       const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
         reserve:async (orderHash,limitMinor) => {
           const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,

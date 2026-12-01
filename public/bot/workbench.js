@@ -968,6 +968,7 @@ const newsReasons = {
   BOT_NEWS_SOURCES_UNAVAILABLE: "本次资讯来源暂时不可用，请在此查看后续执行记录。",
   NEWS_EDITORIAL_REVIEW_REQUIRED: "稿件与已核来源还需交叉核对。请查看原任务的审阅记录。",
   NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED: "所选引语缺少完整的官方说明，稿件尚未签发。请核对原文中的适用条件。",
+  NEWS_EDITORIAL_WRITER_SCOPE_CHANGED: "本期已固定的官方资料或写稿请求发生变化，稿件待核对。",
   NEWS_EDITORIAL_QUALITY_REQUIRED: "稿件经一次修订后仍需要编辑复核，官网尚未收稿。",
   NEWS_EDITORIAL_REPAIR_SCOPE_CHANGED: "修订期间官方资料发生变化，这篇稿件需要重新核对来源。",
   NEWS_SITE_REVIEW_BLOCKED: "官网暂停了这篇稿件的发布。",

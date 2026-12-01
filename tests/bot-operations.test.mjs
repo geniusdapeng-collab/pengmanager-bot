@@ -13,6 +13,7 @@ import { hash } from '../src/bot/core-store.mjs';
 import { ContentDirectorService } from '../src/services/content-director-service.mjs';
 import { ContentOpsService } from '../src/services/content-ops-service.mjs';
 import { contentOpsRef } from '../src/domain/content-ops.mjs';
+import { hashObject } from '../src/domain/hash.mjs';
 import { JsonStore } from '../src/storage/json-store.mjs';
 import { loadSeedState, migrateEditorialState } from '../src/services/bootstrap.mjs';
 import { migrateContentOpsState } from '../src/services/content-ops-migration.mjs';
@@ -140,6 +141,20 @@ async function nativeFixture(t, { onReview } = {}) {
   return { app, calls, approvals, origin, native };
 }
 
+function websiteFixtureNative(t, { app, native }, websiteSlug) {
+  // Keep the fixture address and note readable under the real contact-data
+  // scanner. The service still checks the exact package and activation lease.
+  const publishEdition = app.editorial.publishEditionWithAi.bind(app.editorial);
+  t.mock.method(app.editorial, 'publishEditionWithAi', (id, input, ctx, options) =>
+    publishEdition(id, { ...input, authorizationNote: 'Standing publication authority for the isolated website fixture.' }, ctx, options));
+  return { ...native, reviewChannel(input) {
+    const { opportunity } = input;
+    if (opportunity.correctionBinding) return native.reviewChannel(input);
+    assert.equal(opportunity.websiteSlug, undefined, 'Untrusted source copy cannot supply the initial website address.');
+    return native.reviewChannel({ ...input, opportunity: { ...opportunity, websiteSlug } });
+  } };
+}
+
 test('the 28 channels disclose exact supported forms, archive defaults, and account confirmation gates', () => {
   const catalog = loadOperationsCatalog();
   const matrix = planChannels({ catalog,
@@ -161,6 +176,8 @@ test('the 28 channels disclose exact supported forms, archive defaults, and acco
 
 test('BOT-owned native job stays leased through real local website activation and byte readback', async t => {
   const f = await nativeFixture(t);
+  const websiteSlug = 'fixture-versioned-publication';
+  const native = websiteFixtureNative(t, f, websiteSlug);
   const core = createBotCore({ clock: () => date });
   t.after(() => core.close());
   const mandate = core.createMandate({ objective: 'Explain article publication mechanics', idempotencyKey: 'fixture-mandate',
@@ -170,7 +187,7 @@ test('BOT-owned native job stays leased through real local website activation an
   const task = core.createTask({ title: 'Verified publishing workflow', mandateId: mandate.id, idempotencyKey: 'fixture-native-task',
     input: { opportunity: { title: 'Explain safe publication of a versioned article', locale: 'en-US', claimIds: [sourceClaim.id],
       primaryMarketing: true, duplicate: true, correction: true, websiteSlug: 'untrusted-path' } } }, owner);
-  const ops = createBotOperations({ nativeApp: f.app, native: f.native, mode: 'fixture', clock: () => date,
+  const ops = createBotOperations({ nativeApp: f.app, native, mode: 'fixture', clock: () => date,
     semanticPlanner: async input => {
       assert.equal(input.facts[0].sourceUrl, sourceClaim.source.url);
       return { value: { action: 'prepare', reason: 'Reader demand is supported by the approved primary source.', claimIds: [sourceClaim.id] } };
@@ -189,7 +206,7 @@ test('BOT-owned native job stays leased through real local website activation an
   await assert.rejects(f.app.contentDirector.processJob(separate.id), { code: 'MANAGED_JOB_LEASE_REQUIRED' });
   const channel = await drive(reviewer, 'review');
   assert.equal(channel.state, 'succeeded', JSON.stringify(channel.output));
-  assert.notEqual(channel.output.packageRecord.slug, 'untrusted-path');
+  assert.equal(channel.output.packageRecord.slug, websiteSlug);
   const expectedPath = `/en/articles/${channel.output.packageRecord.slug}`;
   assert.equal((await fetch(f.origin + expectedPath)).status, 404);
   const published = await drive(connector, 'publish');
@@ -218,7 +235,7 @@ test('BOT-owned native job stays leased through real local website activation an
   const accepted = core.ingestEvent({ mandateId: corrected.id, sourceId: 'release-feed', eventKey: 'corrected-source-v2',
     payloadRef: 'exact-authorized-poll-event', title: 'Versioned source correction' }, { ...owner, role: 'system', actorId: 'fixture-source-scheduler' });
   assert.equal(accepted.tasks.length, 1);
-  const nextOps = createBotOperations({ nativeApp: f.app, native: f.native, mode: 'fixture', clock: () => date,
+  const nextOps = createBotOperations({ nativeApp: f.app, native, mode: 'fixture', clock: () => date,
     resolveOpportunity: async () => ({ title: 'Correct safe publication with new preflight evidence', locale: 'en-US',
       sourceUrl: correctionClaim.source.url, claimIds: [sourceClaim.id, correctionClaim.id],
       candidate: { text: correctionClaim.text, sourceUrl: correctionClaim.source.url } }),
@@ -231,7 +248,7 @@ test('BOT-owned native job stays leased through real local website activation an
     const step = core.claim({ kinds: [kind] }, role);
     assert.ok(step, `expected the correction ${kind} lease`);
     const result = await runBotStep(core, nextOps, step, role);
-    assert.equal(result.state, 'succeeded', JSON.stringify(result.output));
+    assert.equal(result.state, 'succeeded', `${kind}: ${JSON.stringify(result.output)}`);
   }
   const canonical = f.app.editorial.publicDetail({ locale: 'en-US', format: 'article', slug: channel.output.packageRecord.slug });
   const replacement = f.app.editorial.getRelease(canonical.id);
@@ -253,16 +270,20 @@ test('revocation during independent release review leaves the exact candidate ou
       core.revokeMandate(mandate.id, { expectedRevision: mandate.revision, idempotencyKey: 'stop-at-final-native-review' }, owner);
     }
   } });
+  const websiteSlug = 'fixture-revocation-review';
+  const native = websiteFixtureNative(t, f, websiteSlug);
   core.createTask({ title: 'Revocation test', mandateId: mandate.id, idempotencyKey: 'stop-gate-task',
     input: { opportunity: { title: 'Versioned publication', locale: 'en-US', claimIds: [sourceClaim.id] } } }, owner);
-  const ops = createBotOperations({ nativeApp: f.app, native: f.native, mode: 'fixture', clock: () => date,
+  const ops = createBotOperations({ nativeApp: f.app, native, mode: 'fixture', clock: () => date,
     semanticPlanner: async () => ({ value: { action: 'prepare', reason: 'A scoped lesson.', claimIds: [sourceClaim.id] } }) });
   const drive = (kind, role = worker) => runBotStep(core, ops, core.claim({ kinds: [kind] }, role), role);
   assert.equal((await drive('discover')).state, 'succeeded');
   assert.equal((await drive('prepare')).state, 'succeeded');
   const reviewed = await drive('review', reviewer);
   assert.equal(reviewed.state, 'succeeded');
+  assert.equal(reviewed.output.packageRecord.slug, websiteSlug);
   await assert.rejects(drive('publish', connector), { code: 'STALE_LEASE' });
+  assert.equal(f.approvals.filter(kind => kind === 'editorial.website_release').length, 1);
   assert.equal((await fetch(f.origin + reviewed.output.packageRecord.canonicalPath)).status, 404);
   assert.equal(f.app.store.snapshot(['websiteRoutes']).websiteRoutes.length, 0);
   assert.equal(f.app.store.snapshot(['websiteReleases']).websiteReleases[0].status, 'approved');
@@ -381,12 +402,22 @@ test('the exact Zhihu question creates a reviewed native owner handoff, with dis
       scope: '问题回答与专栏的创作入口。', excerpt: '隔离测试记录，只用于验证规则、内容和目的地的摘要绑定。' }],
     checkedAt: new Date(date).toISOString(), expiresAt: new Date(date + 86400000).toISOString(),
     note: 'Isolated test conditions bound to the platform and destination.' }, local());
+  // Keep the approved fixture's identity and digest deterministic before they
+  // become part of the full channel approval evidence.
+  const ruleId = 'RULE-aaaaaaaaaaaaa0aaaaaaaaaa';
+  await app.store.mutate({ type: 'fixture.zhihu-rule-id', actor: 'fixture', payload: {} }, state => {
+    const saved = state.ruleSnapshots.find(row => row.id === rule.id);
+    assert.ok(saved);
+    saved.id = ruleId;
+    const { hash: _previousHash, ...snapshot } = saved;
+    saved.hash = hashObject(snapshot);
+  });
   const target = { channelId: 'zhihu', accountId: account.id, destination: destination.id, form: 'article', visibility: 'public', action: 'publish' };
   core.recordCapability({ ...target, confirmationRequired: true, mode: 'platform_confirmation',
-    policyRef: rule.id, evidenceRef: 'isolated-owner-confirmation', idempotencyKey: 'fixture-zhihu-capability' }, owner);
+    policyRef: ruleId, evidenceRef: 'isolated-owner-confirmation', idempotencyKey: 'fixture-zhihu-capability' }, owner);
   const mandate = core.createMandate({ objective: 'Prepare an answer for an already-existing question', idempotencyKey: 'fixture-zhihu-mandate',
     allowedActions: [{ ...target, risk: 'human' }], requiredOutcomes: [target.channelId],
-    trustScope: { zhihu: { form: 'answer', questionId, questionTitle: '如何安全发布一篇有版本的文章？', url: questionUrl, ruleId: rule.id } } }, owner);
+    trustScope: { zhihu: { form: 'answer', questionId, questionTitle: '如何安全发布一篇有版本的文章？', url: questionUrl, ruleId } } }, owner);
   const task = core.createTask({ title: 'Prepare a verified Zhihu answer', mandateId: mandate.id, idempotencyKey: 'fixture-zhihu-task',
     input: { opportunity: { title: '安全发布已有版本的文章', claimIds: [sourceClaim.id] } } }, owner);
   const native = createNativeBotAdapter({ app, mode: 'fixture', now: () => date,

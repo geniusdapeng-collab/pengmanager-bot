@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { json } from '../src/bot/core-store.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, completePublicNewsQuotes, isNewsBrief, publicNewsEditorialIssues, requestNewsCopyReview, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { applyPublicNewsQuoteChoice, buildNewsBrief, completePublicNewsQuotes, isNewsBrief, publicNewsEditorialIssues, publicNewsQuoteOptions,
+  publicNewsReaderReviewIssues, publicNewsSelectedQuoteFacts, readNewsWriterSources, requestNewsCopyReview, requestNewsNotes,
+  websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { releaseCandidate } from '../src/bot/news-sources.mjs';
 
 const now = Date.parse('2026-06-04T03:00:00Z');
 const objective = '每天整理 AI BOT 的新进展，写一篇图文';
@@ -155,11 +158,15 @@ test('restored pre-upgrade public writing and copy review preserve the original 
   const requests = [];
   const model = { completeTask(request) { requests.push([request.scene, hashText(JSON.stringify(request.messages))]); } };
   const brief = make([fact], { ...copy, readerGuide });
+  await requestNewsNotes(model, { objective, facts:[fact] });
   await requestNewsNotes(model, { objective, facts:[fact], legacyReaderReview:true });
+  await requestNewsNotes(model, { objective, facts:[fact], privateSourceScope:{ mandateId:'mandate-ref', taskId:'task-ref' } });
   await requestNewsCopyReview(model, { objective, brief, legacyReaderReview:true,
     facts:[{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }] });
   assert.deepEqual(requests, [
+    ['content.section', '3cf90f59f80d1ec761cfa5c2d868832dad787feaee2f72a959c66d99aa896fe5'],
     ['content.section', 'a3ea97a85a9c1e0ce42cab7d1af4d8846901d12aa1b821290b6217efa9c2699b'],
+    ['content.section', 'b0231f5dde8c2ec5c779121e0c03d4b12420f149663f004419c2175b93e1b7a5'],
     ['content.repair.copyedit', '88d8406d3112ca9a7d8abacf77bd89e9e3fee045f880e0c601864a8048fd6f2e'],
   ]);
 });
@@ -259,6 +266,21 @@ test('public quotes strip a terminal same-repository change reference and matchi
   }
 });
 
+test('a sole terminal commit citation is attribution only for a matching full commit in the same repository', () => {
+  const point = 'Preserve the approval state on resumed calls.';
+  const commit = 'f59a0893ecd23ce31efae9f258510031e7fea94d';
+  const repoUrl = 'https://github.com/' + project;
+  const link = `([f59a089](${repoUrl}/commit/${commit}))`;
+  assert.deepEqual(completeQuotes(`- ${point} ${link}`, [point]).completed.sections[0].evidence, [point]);
+  assert.equal(completeQuotes(`${point} ${link}`, [point]).completed, null);
+  for (const suffix of [
+    link.replace(repoUrl, 'https://github.com/other/agent-sdk'),
+    link.replace('[f59a089]', '[f59a088]'),
+    link.replace(commit, commit.slice(0, 7)),
+    link + ' only for matching requests.',
+  ]) assert.equal(completeQuotes(`- ${point} ${suffix}`, [point]).completed, null, suffix);
+});
+
 test('malformed, shared, or substantive links remain ineligible for public quotes', () => {
   const repoUrl = 'https://github.com/' + project;
   const otherRepo = 'https://github.com/other/agent-sdk';
@@ -318,4 +340,180 @@ test('initial public author recovery only reconciles unique inline-code punctuat
   const ambiguous = body + '\n- Add billable units to the usage view when metering is imported.';
   assert.equal(build([mismatched[0]], [{ ...source, reviewedSource:{ ...source.reviewedSource,
     excerpt:ambiguous, sha256:hashText(ambiguous) } }]), null);
+});
+
+const ollamaProject = 'ollama/ollama';
+const ollamaUrl = 'https://github.com/ollama/ollama/releases/tag/v0.40.19';
+const ollamaQuote = 'inkling2: faster short histories, draft proposals and conv snapshots';
+const ollamaTime = Date.parse('2026-12-01T20:25:00Z');
+
+function ollamaRelease(body) {
+  return { draft:false, prerelease:false, tag_name:'v0.40.19', published_at:'2026-11-26T17:52:02Z', html_url:ollamaUrl, body };
+}
+
+function ollamaFact(release) {
+  const candidate = releaseCandidate(ollamaProject, release, ollamaTime);
+  return { ...candidate, claimId:fact.claimId, sourceDigest:fact.sourceDigest, state:'approved',
+    reviewedSource:{ ...fact.reviewedSource, registeredClaimUrl:ollamaUrl,
+      excerpt:candidate.sourceExcerpt, sha256:hashText(candidate.sourceExcerpt) } };
+}
+
+test('Ollama public writer selects an official item by index and preserves its exact bytes even when prose paraphrases it', async () => {
+  const release = ollamaRelease(`## What's Changed\n* Bump llama-server\n* ${ollamaQuote} by @dhiltgen in https://github.com/ollama/ollama/pull/19881`);
+  const context = { url:'https://github.com/ollama/ollama/pull/19881', title:'Change details',
+    body:'Review the existing runtime and its prerequisites before selecting an evaluation task.', mergedAt:'2026-11-25T17:00:00Z' };
+  context.digest = hashText(context.title + '\n\n' + context.body);
+  const source = { ...ollamaFact(release), editorialContext:[context] };
+  const [verified] = await readNewsWriterSources({ facts:[source], now:ollamaTime, async fetchImpl(url, options) {
+    assert.equal(url, 'https://api.github.com/repos/ollama/ollama/releases/tags/v0.40.19');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    return Response.json(release);
+  } });
+  const quoteOptions = publicNewsQuoteOptions([verified]);
+  assert.deepEqual(quoteOptions, [{ claimId:source.claimId, quotes:[ollamaQuote] }]);
+  assert.equal(verified.releaseBodyHash, hashText(release.body));
+  assert.equal(verified.reviewedSource.sha256, source.reviewedSource.sha256);
+
+  const { points, ...section } = copy.sections[0];
+  const writerChoice = { ...copy, readerGuide, sections:[{ ...section, pointChoice:1 }] };
+  const nonverbatim = { ...writerChoice, sections:[{ ...section, points:[ollamaQuote.replace('histories', 'history')] }] };
+  assert.equal(buildNewsBrief({ facts:[source], now:ollamaTime, copy:nonverbatim, restorePublicQuoteDelimiters:true }), null);
+  const response = await requestNewsNotes({ completeTask(request) {
+    assert.match(request.messages[0].content, /pointChoice:integer/u);
+    assert.match(request.messages[0].content, /从 1 开始的整数/u);
+    assert.match(request.messages[0].content, /权限、可见记录和测试环境明确写为待确认条件/u);
+    assert.match(request.messages[0].content, /editorialContext 仅用于核对该变化的条件/u);
+    assert.deepEqual(JSON.parse(request.messages[1].content), { objective, sources:[{
+      claimId:source.claimId, project:ollamaProject, version:'v0.40.19', publishedAt:source.publishedAt,
+      quotes:[{ id:1, text:ollamaQuote, editorialContext:[context] }],
+    }] });
+    return { value:writerChoice };
+  } }, { objective, facts:[verified], quoteOptions });
+  const canonical = applyPublicNewsQuoteChoice(response.value, quoteOptions);
+  assert.deepEqual(canonical.sections, [{ ...section, points:[ollamaQuote] }]);
+  assert.equal(writerChoice.sections[0].pointChoice, 1);
+  const brief = buildNewsBrief({ facts:[source], now:ollamaTime, copy:canonical });
+  assert.deepEqual(brief.sections[0].evidence, [ollamaQuote]);
+  assert.equal(completePublicNewsQuotes(brief, [verified]).digest, brief.digest);
+});
+
+test('public writer choices exclude unreviewed, ambiguous, linked, nested and non-prose notes and cap usable options', () => {
+  const available = Array.from({ length:14 }, (_, i) => `Acknowledge trace event ${String(i).padStart(2, '0')} after saving its record.`);
+  const duplicates = 'Record the audit result once.';
+  const body = '# Source heading\n\nSecondary title\n---------------\n\nTitle with equals\n=========\n\n' +
+    '    indented_code_is_not_a_release_item()\n\n```text\nRun the fenced code only after a check.\n```\n\n' +
+    '> Quoted background instead of a change.\n\n- [Read the source](relative/page)\n- [Reference][guide]\n' +
+    '- Only send one response when there is a retry.\n  - Requires additional configuration.\n\n' +
+    '| Release notes | Expected records |\n| --- | --- |\n| Table cells should not be cited | Metadata |\n\n' +
+    'Release candidate | Metadata\n--- | ---\nSummary | Column data\n\n- chore: reorder the release readme\n' +
+    `- ${duplicates}\n- ${duplicates}\n\n` + available.map(quote => '- ' + quote).join('\n') + '\n\nAn unsigned detail must not be offered.';
+  const approved = body.slice(0, body.lastIndexOf('\n\n'));
+  const source = { ...fact, releaseBody:body, releaseBodyHash:hashText(body),
+    reviewedSource:{ ...fact.reviewedSource, excerpt:approved, sha256:hashText(approved) } };
+  assert.deepEqual(publicNewsQuoteOptions([source]), [{ claimId:source.claimId, quotes:available.slice(0, 12) }]);
+  assert.equal(publicNewsQuoteOptions([source, source]), null);
+  assert.equal(publicNewsQuoteOptions([{ ...source, releaseBodyHash:hashText('another release') }]), null);
+  assert.equal(publicNewsQuoteOptions([{ ...source, privateSourceScope:{ mandateId:'private' } }]), null);
+  assert.equal(publicNewsQuoteOptions([{ ...source, releaseBody:'\n# Only a heading', releaseBodyHash:hashText('\n# Only a heading') }]), null);
+});
+
+test('writer readback rejects stale or private facts, changed sources and sensitive release data before any writing', async () => {
+  const body = `- ${ollamaQuote}\n\n` + 'x'.repeat(5000);
+  const release = ollamaRelease(body);
+  const source = ollamaFact(release);
+  const fetchImpl = async () => Response.json(release);
+  const until = Date.parse(source.publishedAt) + 7 * 86400000;
+  assert.equal((await readNewsWriterSources({ facts:[source], now:until, fetchImpl }))[0].claimId, source.claimId);
+  await assert.rejects(readNewsWriterSources({ facts:[source], now:until + 1, fetchImpl:assert.fail }),
+    { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+  await assert.rejects(readNewsWriterSources({ facts:[{ ...source, privateSourceScope:{} }], now:ollamaTime, fetchImpl:assert.fail }),
+    { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+  await assert.rejects(readNewsWriterSources({ facts:[source], now:ollamaTime,
+    fetchImpl:async () => Response.json({ ...release, body:body.replace('draft proposals', 'edits') }) }),
+  { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+  await assert.rejects(readNewsWriterSources({ facts:[source], now:ollamaTime,
+    fetchImpl:async () => Response.json({ ...release, body:body + '\nRelease contact: editorial@example.test' }) }),
+  { code:'NEWS_COPY_REVIEW_SOURCE_SENSITIVE' });
+  await assert.rejects(readNewsWriterSources({ facts:[source], now:ollamaTime,
+    fetchImpl:async () => new Response(null, { status:503 }) }), { code:'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE' });
+});
+
+test('canonical writer conversion accepts just one valid integer per original source, in order', () => {
+  const sources = [{ claimId:fact.claimId, quotes:[ollamaQuote] },
+    { claimId:'C-other', quotes:['Use the previously stored trace.', 'Keep the original tool name.'] }];
+  const { points, ...section } = copy.sections[0];
+  const first = { ...section, pointChoice:1 };
+  const second = { ...section, claimId:'C-other', pointChoice:2 };
+  const selected = sections => applyPublicNewsQuoteChoice({ ...copy, sections }, sources);
+  assert.deepEqual(selected([first,second]).sections.map(row => row.points), [[ollamaQuote], [sources[1].quotes[1]]]);
+  for (const bad of [undefined, 0, 2, 0.5, '1', [1], null]) assert.equal(selected([{ ...first, pointChoice:bad },second]), null);
+  for (const sections of [[second,first], [first,first], [first], [first,second,second],
+    [{ ...first, points:[ollamaQuote] },second], [{ ...first, evidenceIndex:0 },second]]) assert.equal(selected(sections), null);
+  assert.equal(applyPublicNewsQuoteChoice({ ...copy, points:[ollamaQuote], sections:[first,second] }, sources), null);
+  assert.equal(applyPublicNewsQuoteChoice({ ...copy, sections:[first,second] }, [sources[0],sources[0]]), null);
+  const otherUrl = sourceUrl.replace('/example/agent-sdk/', '/example/other-sdk/');
+  const otherFact = { ...fact, sourceUrl:otherUrl, project:'example/other-sdk', claimId:'C-other',
+    reviewedSource:{ ...fact.reviewedSource, registeredClaimUrl:otherUrl, claimId:'C-other' } };
+  const verified = [fact, otherFact].map((item, index) => {
+    const body = sources[index].quotes.map(quote => '- ' + quote).join('\n');
+    return { ...item, releaseBody:body, releaseBodyHash:hashText(body),
+      reviewedSource:{ ...item.reviewedSource, excerpt:body, sha256:hashText(body) } };
+  });
+  requestNewsNotes({ completeTask(request) {
+    assert.deepEqual(JSON.parse(request.messages[1].content).sources[1].quotes, [
+      { id:1, text:sources[1].quotes[0] }, { id:2, text:sources[1].quotes[1] },
+    ]);
+  } }, { objective, facts:verified, quoteOptions:sources });
+  assert.throws(() => requestNewsNotes({ completeTask:assert.fail }, { objective, facts:[fact],
+    quoteOptions:[sources[1]] }), { code:'NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED' });
+});
+
+test('one release cannot supply another selected item or its PR as prerequisite evidence', () => {
+  const featureA = 'Preserve the trace identifier when a suspended worker resumes.';
+  const featureB = 'Expose the decision label after an archived tool result is read.';
+  const pull = number => 'https://github.com/' + project + '/pull/' + number;
+  const context = (number, title, body) => ({ url:pull(number), title, body, mergedAt:'2026-06-03T18:00:00Z',
+    digest:hashText(title + '\n\n' + body) });
+  const contextA = context(41, 'Worker resume behavior', 'Use the dedicated trace collector before testing worker resume.');
+  const contextB = context(42, 'Archived tool result behavior', 'Enable archived result reading before checking the decision label.');
+  const releaseBody = `# Changes\n- ${featureA} by @maintainer in ${pull(41)}\n- ${featureB} (#42)`;
+  const original = { ...fact, releaseBody, releaseBodyHash:hashText(releaseBody), editorialContext:[contextA, contextB],
+    reviewedSource:{ ...fact.reviewedSource, excerpt:releaseBody, sha256:hashText(releaseBody) } };
+  const options = publicNewsQuoteOptions([original]);
+  assert.deepEqual(options, [{ claimId:fact.claimId, quotes:[featureA, featureB] }]);
+  requestNewsNotes({ completeTask(request) {
+    const [source] = JSON.parse(request.messages[1].content).sources;
+    assert.equal(source.editorialContext, undefined);
+    assert.deepEqual(source.quotes, [{ id:1, text:featureA, editorialContext:[contextA] },
+      { id:2, text:featureB, editorialContext:[contextB] }]);
+  } }, { objective, facts:[original], quoteOptions:options });
+
+  const selected = publicNewsSelectedQuoteFacts([original], [featureA]);
+  assert.deepEqual(selected, [{ ...original, editorialContext:[contextA], readerReleaseBody:featureA }]);
+  assert.equal(publicNewsSelectedQuoteFacts([original], ['Preserve the trace identifier']), null);
+  assert.equal(publicNewsSelectedQuoteFacts([original], []), null);
+  assert.deepEqual(publicNewsSelectedQuoteFacts([{ ...original, editorialContext:[{ ...contextA, body:'Changed context body.' }, contextB] }],
+    [featureA])[0].editorialContext, []);
+  const scopedDraft = make(selected, { ...copy, readerGuide, sections:[{ ...copy.sections[0], points:[featureA] }] });
+  assert.deepEqual(scopedDraft.supplementalSources, [{ sourceIndex:0, url:contextA.url, excerptHash:contextA.digest }]);
+  requestNewsCopyReview({ completeTask(request) {
+    const [source] = JSON.parse(request.messages[1].content).sources;
+    assert.equal(source.releaseBody, featureA);
+    assert.deepEqual(source.editorialContext, [contextA]);
+    assert.deepEqual(source.points, [featureA]);
+    assert.doesNotMatch(JSON.stringify(request), /archived result reading/u);
+  } }, { objective, brief:scopedDraft, facts:[{ ...selected[0], editorialContext:[contextA, contextB] }] });
+  assert.throws(() => requestNewsCopyReview({ completeTask:assert.fail }, { objective, brief:scopedDraft,
+    facts:[{ ...selected[0], readerReleaseBody:featureB }] }), { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+
+  const review = quote => ({ situation:'pass', decision:'pass', prerequisites:'pass', prerequisiteEvidence:[{ evidenceIndex:0, quote }] });
+  assert.deepEqual(publicNewsReaderReviewIssues(review(contextA.body), selected), []);
+  assert.deepEqual(publicNewsReaderReviewIssues(review(contextB.body), [original]), [], 'legacy full-source evidence remains compatible');
+  for (const quote of [featureB, contextB.body]) {
+    assert.deepEqual(publicNewsReaderReviewIssues(review(quote), [{ ...selected[0], editorialContext:[contextA, contextB] }]),
+      ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED']);
+  }
+  assert.deepEqual(publicNewsReaderReviewIssues(review(contextA.body), [{ ...selected[0], releaseBodyHash:hashText('different body') }]),
+    ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED']);
 });
