@@ -10,6 +10,7 @@ import { createMeter } from '../src/bot/meter.mjs';
 import { buildNewsBrief, requestNewsCopyReview, requestNewsNotes } from '../src/bot/news-brief.mjs';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
+import { createNativeBotAdapter } from '../src/bot/operations-native.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
 import { ModelDispatcher } from '../src/model-routing/dispatcher.mjs';
@@ -426,5 +427,220 @@ for (const scenario of ['fresh', 'source outage', 'legacy unsigned incomplete', 
       assert.equal(result.output.newsQuoteContext, 'complete');
       assert.deepEqual(site.readOrder(mandateId, taskId).brief.sections[0].evidence, [official]);
     }
+  });
+}
+
+test('the real native adapter defers writer endpoint initialization until preparation', async () => {
+  let endpointReads = 0;
+  let preparations = 0;
+  let configured = false;
+  const prepared = { wireSha256:'a'.repeat(64), execute:assert.fail };
+  const deepSeek = {
+    get chatEndpoint() {
+      endpointReads++;
+      assert.equal(configured, true);
+      return 'https://model.example.test/v1/chat/completions';
+    },
+    prepareTask(request) {
+      preparations++;
+      assert.deepEqual(JSON.parse(request.messages[1].content).sources[0].quotes, [{ id:1, text:excerpt }]);
+      return prepared;
+    },
+  };
+  const native = createNativeBotAdapter({ app:{ contentDirector:{ model:{ deepSeek } }, editorial:{}, store:{} } });
+  assert.deepEqual([endpointReads, preparations], [0, 0]);
+  configured = true;
+  const source = { ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) };
+  assert.deepEqual(await native.prepareNewsNotes({ objective, facts:[source], quoteOptions:[{ claimId:fact.claimId, quotes:[excerpt] }] }),
+    { endpoint:'https://model.example.test/v1/chat/completions', ...prepared });
+  assert.deepEqual([endpointReads, preparations], [1, 1]);
+});
+
+for (const scenario of ['settled replay', 'release body drift', 'writer wire drift', 'site authority drift', 'fact review drift',
+  'fact authority drift', 'copy authority drift', 'copy evidence drift', 'selected quote repair and signed replay',
+  'no safe options', 'invalid quote index', 'legacy settled', 'legacy unknown']) {
+  test(`scheduled public writer preserves its paid quote-choice boundary through ${scenario}`, async t => {
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), 'public-writer-quote-choice-'));
+    const journal = createJournal();
+    let now = start;
+    let writerCalls = 0, prepares = 0, preflights = 0, edits = 0, posts = 0, newFactCalls = 0;
+    const settleBeforeRestart = ['settled replay', 'release body drift', 'writer wire drift', 'site authority drift', 'fact review drift'].includes(scenario);
+    const legacy = scenario.startsWith('legacy');
+    const selectedScope = scenario === 'selected quote repair and signed replay';
+    const unrelatedQuote = 'Operators can configure a separate log retention policy.';
+    const contexts = [123, 124].map(number => {
+      const title = `Verify change ${number}`;
+      const body = number === 123 ? 'A saved cursor is visible in the addressed test environment.' : unrelatedQuote;
+      return { url:`https://github.com/example/agent/pull/${number}`, title, body,
+        mergedAt:'2026-11-29T08:00:00.000Z', digest:hashText(title + '\n\n' + body) };
+    });
+    const releaseBody = selectedScope ? `# Changes\n- ${excerpt} by @fixture in ${contexts[0].url}\n` +
+      `- ${unrelatedQuote} by @fixture in ${contexts[1].url}` : '# Changes\n- ' + excerpt;
+    let approvedFact = fact;
+    if (selectedScope) {
+      const identity = identifySourceCandidate({ sourceUrl, text:releaseBody, sourceExcerpt:releaseBody });
+      approvedFact = { ...fact, claimId:identity.id, sourceDigest:identity.sourceDigest, text:releaseBody, editorialContext:contexts,
+        reviewedSource:{ ...fact.reviewedSource, claimId:identity.id, excerpt:releaseBody, sha256:hashText(releaseBody) } };
+    }
+    let restarting = false;
+    const requestWires = [];
+    const signedBodies = [];
+    const site = createNewsSubmission({ directory:join(directory, 'site'), origin, clock:() => now,
+      async send(_target, body) {
+        const order = JSON.parse(body);
+        posts++;
+        signedBodies.push(body);
+        assert.deepEqual(order.brief.sections[0].evidence, [excerpt]);
+        if (selectedScope) assert.deepEqual(order.brief.supplementalSources,
+          [{ sourceIndex:0, url:contexts[0].url, excerptHash:contexts[0].digest }]);
+        return { status:200, type:'application/json', body:JSON.stringify({ schema:'pengmanager.news-receipt/v1',
+          mandateId:order.mandateId, taskId:order.taskId, briefHash:hashObject(order.brief), state:'accepted',
+          cost:{ currency:'CNY', state:'pending' } }) };
+      } });
+    const core = createBotCore({ mode:'real', clock:() => now, journal, readNewsOrder:site.readOrder });
+    t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
+    const { mandateId } = core.createQuickTask({ objective, requestId:'quote-choice-scheduled', timeZone:'Asia/Shanghai' }, owner);
+    const key = site.describe(mandateId, true);
+    core.configureNewsSite(mandateId, { origin, expectedRevision:1, idempotencyKey:'bind-quote-choice' },
+      { origin, fingerprint:key.fingerprint, reviewLimitMinor:0 }, owner);
+    const changeSiteAuthority = () => core.configureNewsSite(mandateId, { origin, expectedRevision:2, idempotencyKey:'change-quote-choice' },
+      { origin, fingerprint:key.fingerprint, reviewLimitMinor:1 }, owner);
+    now += 20 * 3600000;
+    const { id:taskId } = core.runToday(mandateId, { idempotencyKey:'next-day-scheduled-quote-choice' }, owner);
+    const endpoint = 'https://model.example.test/v1';
+    const modelCopy = { ...copy, readerGuide, sections:[{ ...copy.sections[0], claimId:approvedFact.claimId }] };
+    const { points, ...section } = modelCopy.sections[0];
+    const notes = { ...modelCopy, sections:[{ ...section, pointChoice:scenario === 'invalid quote index' ? 0 : 1 }] };
+    const meter = createMeter({ core, dataDir:directory, mode:'real', endpoint,
+      pricing:{ currency:'CNY', reference:'fixture-price', inputPerMillion:1, cacheHitPerMillion:1, outputPerMillion:1 },
+      taskQuota:{ taskIds:[taskId], maxCalls:3, maxTotalTokens:30_000, maxOutputTokens:322 },
+      async fetchImpl(_url, options) {
+        writerCalls++;
+        const wire = JSON.parse(options.body);
+        const [source] = JSON.parse(wire.messages[1].content).sources;
+        assert.equal(wire.max_tokens, 322, 'preparing the request must inherit the active meter output ceiling');
+        const expectedOptions = [{ id:1, text:excerpt }];
+        if (selectedScope) {
+          expectedOptions[0].editorialContext = [contexts[0]];
+          expectedOptions.push({ id:2, text:unrelatedQuote, editorialContext:[contexts[1]] });
+          assert.equal(source.editorialContext, undefined);
+        }
+        assert.deepEqual(source.quotes, legacy ? undefined : expectedOptions);
+        assert.equal(source.excerpt, legacy ? excerpt : undefined);
+        if (scenario === 'legacy unknown') throw new Error('fixture original writer outcome was lost');
+        const value = legacy ? modelCopy : notes;
+        return Response.json({ id:'fixture-source-choice-writer', model:TEXT_PRIMARY_MODEL.officialModelId,
+          choices:[{ finish_reason:'stop', message:{ role:'assistant', content:JSON.stringify(value) } }],
+          usage:{ prompt_tokens:8, completion_tokens:5, total_tokens:13 } });
+      } });
+    const model = new ModelDispatcher({ apiKey:'fixture-test-key', baseUrl:endpoint,
+      taskOutputCap:meter.maxOutputTokens, fetchImpl(url, options, dispatch) {
+        requestWires.push([url, options.body]);
+        return meter.fetch(url, options, dispatch);
+      } });
+    const verifiedFacts = (facts, body = releaseBody) => facts.map(row => ({ ...row, releaseBody:body, releaseBodyHash:hashText(body) }));
+    const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, newsSite:site, perRequestMetering:true,
+      async readNewsFacts({ runReview }) {
+        const { output } = core.getTask(taskId, owner).steps[0];
+        if (!legacy) {
+          assert.equal(output.newsWriterQuoteVersion, 1, 'new wire version must already be durable before fact review');
+          assert.match(output.newsWriterQuoteScope, /^[a-f0-9]{64}$/u);
+        }
+        if (scenario === 'fact authority drift') changeSiteAuthority();
+        if (scenario === 'fact authority drift' || restarting && scenario === 'fact review drift') {
+          await runReview({}, () => { newFactCalls++; });
+        }
+        return [approvedFact];
+      },
+      native:{ mode:'real', resolveClaims:async () => [approvedFact],
+        composeNewsNotes(input) {
+          assert.equal(legacy, true);
+          assert.equal(input.quoteOptions, undefined);
+          return requestNewsNotes(model, input);
+        },
+        readNewsWriterSources({ facts }) {
+          preflights++;
+          if (scenario === 'no safe options') return verifiedFacts(facts, '```text\n' + excerpt + '\n```');
+          return verifiedFacts(facts, restarting && scenario === 'release body drift' ? releaseBody + '\n## Changed heading' : releaseBody);
+        },
+        async prepareNewsNotes(input) {
+          prepares++;
+          const prepared = await requestNewsNotes({ completeTask(request) {
+            if (restarting && scenario === 'writer wire drift') request.messages[0].content += ' Changed wire.';
+            return model.prepareTask(request);
+          } }, input);
+          return { endpoint:model.chatEndpoint, wireSha256:prepared.wireSha256, async execute() {
+            const stored = core.getTask(taskId, owner).steps[0].output.newsWriterQuoteRequest;
+            assert.match(stored.identity, /^[a-f0-9]{64}$/u);
+            const outcome = await prepared.execute();
+            if (settleBeforeRestart && !restarting) fail(409, 'STALE_LEASE', 'Fixture interruption after the original writer receipt.');
+            return outcome;
+          } };
+        },
+        readNewsCopyReviewSources({ facts }) {
+          if (scenario === 'copy authority drift') changeSiteAuthority();
+          return verifiedFacts(facts, scenario === 'copy evidence drift' ? releaseBody + '\n## Changed heading' : releaseBody);
+        },
+        reviewNewsNotes({ brief, facts, editorialNotes }) {
+          edits++;
+          assert.deepEqual(brief.sections[0].evidence, [excerpt]);
+          let readerReview = approvedReaderReview;
+          if (selectedScope) {
+            assert.deepEqual(facts[0].editorialContext, [contexts[0]]);
+            assert.equal(facts[0].readerReleaseBody, excerpt);
+            if (edits === 1) readerReview = { ...approvedReaderReview, prerequisiteEvidence:[{ evidenceIndex:0, quote:unrelatedQuote }] };
+            else assert.deepEqual(editorialNotes, ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED']);
+          }
+          return { value:{ ...modelCopy, readerReview } };
+        },
+      } });
+    const work = step => meter.run(step, worker, () => runBotStep(core, operations, step, worker));
+    let step = core.claim({ taskId, leaseMs:100 }, worker);
+    if (legacy) {
+      const writeOriginal = () => meter.run(step, worker, () => requestNewsNotes(model, { objective, facts:[fact] }));
+      if (scenario === 'legacy unknown') await assert.rejects(writeOriginal(), { code:'MODEL_NETWORK_UNKNOWN' });
+      else await writeOriginal();
+    }
+    let storedRequest;
+    if (settleBeforeRestart) {
+      await assert.rejects(work(step), { code:'STALE_LEASE' });
+      storedRequest = core.getTask(taskId, owner).steps[0].output.newsWriterQuoteRequest;
+      assert.equal(writerCalls, 1);
+      now += 101;
+      if (scenario === 'site authority drift') changeSiteAuthority();
+      restarting = true;
+      step = core.claim({ taskId }, worker);
+    }
+    const result = await work(step);
+    if (storedRequest) assert.deepEqual(result.output.newsWriterQuoteRequest, storedRequest);
+    if (selectedScope || ['settled replay', 'legacy settled'].includes(scenario)) {
+      assert.equal(result.output.code, 'NEWS_SITE_RECEIPT_PENDING');
+      assert.equal(posts, 1);
+      assert.equal(edits, selectedScope ? 2 : 1);
+      assert.deepEqual(site.readOrder(mandateId, taskId).brief.sections[0].evidence, [excerpt]);
+      if (selectedScope) {
+        changeSiteAuthority();
+        now += 31_000;
+        const resumed = await work(core.claim({ taskId }, worker));
+        assert.equal(resumed.output.code, 'NEWS_SITE_RECEIPT_PENDING');
+        assert.deepEqual(signedBodies, [signedBodies[0], signedBodies[0]]);
+        assert.equal(edits, 2);
+      }
+    } else {
+      assert.equal(posts, 0);
+      assert.equal(edits, 0);
+      assert.equal(site.readOrder(mandateId, taskId), null);
+      const quoteHold = ['no safe options', 'invalid quote index'].includes(scenario);
+      assert.equal(result.output.code, quoteHold ? 'NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED' :
+        scenario === 'legacy unknown' ? 'MODEL_NETWORK_UNKNOWN' : 'NEWS_EDITORIAL_WRITER_SCOPE_CHANGED');
+    }
+    assert.equal(newFactCalls, 0);
+    const noPaidWriter = ['no safe options', 'fact authority drift'].includes(scenario);
+    assert.equal(writerCalls, noPaidWriter ? 0 : 1);
+    assert.deepEqual(core.listCosts(owner, mandateId).map(row => row.state),
+      noPaidWriter ? [] : [scenario === 'legacy unknown' ? 'unknown' : 'settled']);
+    if (legacy) assert.deepEqual([preflights, prepares, result.output.newsWriterQuoteVersion, result.output.newsReaderReviewVersion],
+      [0, 0, undefined, 1]);
+    if (legacy || scenario === 'settled replay') assert.deepEqual(requestWires, [requestWires[0], requestWires[0]]);
   });
 }

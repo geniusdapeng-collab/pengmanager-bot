@@ -165,6 +165,8 @@ unset PM_OWNER_LOGIN
 
 JSON Feed 的同源条目可参与事实审核。需要接受单独的官方文档站时，在该 Feed 的 `itemOrigins` 列出准确的 HTTPS origin。GitHub Release 条目绑定已登记仓库。原址更正还需要该官网账号和目的地的 `replace` 能力与低风险授权，并在委托的 `trustScope.autonomousCorrections.sources` 列出允许自动匹配的来源 ID。自动匹配要求同一准确公开来源只对应一个当前公开修订，新事实在独立审核后与原事实不同。可以通过 `trustScope.websiteCorrection` 明确绑定更正的 `claimId`、`releaseId`、`contentId` 和 `slug`。
 
+新的正式定时公开稿在首笔写稿费用前回读已核准的完整官方发行说明，从可逐字核验的条目中生成带编号的引文。写稿选择一个对应条目，宿主把它还原为原文并交给后续校对。已核摘录中没有合格条目时，本期会停在 `NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED`。重启后沿用已固定的请求，信源或请求发生变化时以 `NEWS_EDITORIAL_WRITER_SCOPE_CHANGED` 停下来核对。正式发布仍需要独立审核和匿名网页回执。〔A〕 [初稿和信源](../src/bot/news-brief.mjs) · [请求恢复与提交](../src/bot/operations.mjs)
+
 签发一条窄范围、短期限的正式官网委托。通过 `POST /api/bot/v1/tasks` 提交 `mandateId`、`title`、`claimIds`，也可以从 `/events` 登记实际线索、已审核 Claim 与稳定 `externalId`。任务回读展示原生 Job、28 行处置、审核和回执。
 
 如果交付目标含正式 GEO 观测，将对应公开阵地的 `outcome="observation"` 列为必须成果，并在 `trustScope.geo` 写清楚 `provider`、固定 `queryIds`、题集版本 `questionRevision` 和按分计的 `reserveMinorPerRound`。在本文示例费率下，按一个问题、一次独立搜索和一个原生回答的完整上下文及输出上界，同一阵地单轮最低预留 526 分。多题按逐题上界相加。应用以配置和当前原生路由报价重新核验，要求委托到期时间晚于实际公开后的第 7 天。

@@ -95,9 +95,13 @@ const themes = [
   "零散思考：内容经营是一组可回放的决策",
 ];
 
-test("thirty technology, product, case and thought themes pass offline article structure gates", async t => {
+async function checkArticleThemes(t, batch, firstIndex) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), "pm-article-regression-"));
   const store = new JsonStore({ filePath: join(directory, "state.json") });
+  t.after(async () => {
+    try { await store.close(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  });
   await store.open(() => loadSeedState(resolve(import.meta.dirname, "fixtures/legacy-plane/seed")));
   await migrateEditorialState(store, { publicOrigin: "https://workbench.example.net" });
   const backup = createEditorialBackup({ store });
@@ -113,9 +117,9 @@ test("thirty technology, product, case and thought themes pass offline article s
     artifactRoot: join(directory, "content-director"),
     autoStart: false,
   });
-  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
   const failures = [];
-  for (const [index, topic] of themes.entries()) {
+  for (const [offset, topic] of batch.entries()) {
+    const index = firstIndex + offset;
     const ctx = () => ({ method: "local", actor: "offline article regression", idempotencyKey: randomUUID() });
     const job = await director.createJob({
       intent: `${topic}，写一篇结构完整、有取舍和交付边界的技术文章`,
@@ -137,4 +141,13 @@ test("thirty technology, product, case and thought themes pass offline article s
     }
   }
   assert.deepEqual(failures, []);
-});
+}
+
+// Each transition persists the full store. A fresh fixture every five jobs
+// keeps unused revisions from earlier themes out of later batches.
+const themesPerBatch = 5;
+for (let first = 0; first < themes.length; first += themesPerBatch) {
+  const batch = themes.slice(first, first + themesPerBatch);
+  test(`themes ${first + 1}–${first + batch.length} pass offline article structure gates`,
+    t => checkArticleThemes(t, batch, first));
+}
