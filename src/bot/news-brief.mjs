@@ -191,7 +191,7 @@ export function websiteEditionFor(brief) {
 
 // Only reviewed bytes support the editorial copy. URLs, timestamps, attribution and chart values
 // are assembled by the worker from the source records, never supplied by the language model.
-export function buildNewsBrief({ facts, now, copy, privateSourceScope }) {
+export function buildNewsBrief({ facts, now, copy, privateSourceScope, restorePublicQuoteDelimiters = false }) {
   if (!Number.isFinite(now) || !Array.isArray(facts) || !facts.length || facts.length > 5 ||
       (privateSourceScope !== undefined && !validPrivateScope(privateSourceScope)) ||
       !facts.every(fact => validSource(fact, now, privateSourceScope)) || !prose(copy?.title, 4, 120) || !prose(copy.intro, 12, 750) ||
@@ -204,9 +204,13 @@ export function buildNewsBrief({ facts, now, copy, privateSourceScope }) {
     if (!fact || !prose(row.heading, 3, 120) || !prose(row.body, 35, 3000) || !Array.isArray(row.points) ||
         !row.points.length || row.points.length > 4) return null;
     const excerpt = fact.reviewedSource.excerpt;
-    if (!row.points.every(point => typeof point === 'string' && point.trim().length >= 6 && point.length <= 240 &&
-        excerpt.includes(point.trim()))) return null;
-    const points = row.points.map(point => point.trim());
+    if (!row.points.every(point => typeof point === 'string' && point.trim().length >= 6 && point.length <= 240)) return null;
+    const points = row.points.map(point => {
+      const text = point.trim();
+      if (excerpt.includes(text)) return text;
+      return restorePublicQuoteDelimiters && !privateSourceScope ? restoreInlineQuote(text, fact) : null;
+    });
+    if (points.some(point => point === null)) return null;
     const comparable = points.map(normalized);
     if (comparable.some((point, index) => comparable.some((other, j) => j !== index && other.includes(point)))) return null;
     byId.delete(fact.claimId);
@@ -235,6 +239,117 @@ export function buildNewsBrief({ facts, now, copy, privateSourceScope }) {
   const rendered = privateSourceScope ? { ...article, privateSourceScope } : publicCopy(article);
   const result = { ...rendered, digest: hashObject(rendered) };
   return isNewsBrief(result) ? result : null;
+}
+
+const RELEASE_BULLET = /^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?=\S)/u;
+const RELEASE_BOUNDARY = /^(?:#{1,6}(?:\s|$)|>|<|\[.+\]:|(?:[-*_][ \t]*){3,}$)/u;
+const RELEASE_COMMIT_ENTRY = /^\[`?[a-f0-9]{7,40}`?\]\(/iu;
+
+function releaseQuoteUnits(body) {
+  const units = [];
+  let fence, unit;
+  for (const raw of body.split('\n')) {
+    const line = raw.trim();
+    const marker = /^(?:`{3,}|~{3,})/u.exec(line)?.[0];
+    if (fence) {
+      if (marker?.[0] === fence[0] && marker.length >= fence.length && marker === line) fence = undefined;
+      continue;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    if (marker || RELEASE_BOUNDARY.test(line)) {
+      if (unit?.bullet && (indent > unit.indent || marker && !unit.blank)) unit.unsupported = true;
+      if (unit) units.push(unit);
+      unit = undefined;
+      fence = marker;
+      continue;
+    }
+    if (!line) {
+      if (unit) unit.blank = true;
+      continue;
+    }
+    const bullet = RELEASE_BULLET.exec(raw);
+    if (bullet && RELEASE_COMMIT_ENTRY.test(raw.slice(bullet[0].length))) {
+      if (unit) units.push(unit);
+      unit = undefined;
+      continue;
+    }
+    if (unit && (!bullet && (!unit.blank || unit.bullet && indent > unit.indent) ||
+        bullet && unit.bullet && indent > unit.indent)) {
+      unit.text += (unit.blank ? '\n\n' : '\n') + raw;
+      // Nested lists and paragraph breaks can carry independent qualifications.
+      // The flat claim format cannot safely quote them as one source item.
+      if (bullet || unit.blank) unit.unsupported = true;
+      unit.blank = false;
+      continue;
+    }
+    if (unit) units.push(unit);
+    unit = { text:bullet ? raw.slice(bullet[0].length) : raw.trimStart(), bullet:Boolean(bullet), indent, blank:false, unsupported:false };
+  }
+  if (unit) units.push(unit);
+  return units;
+}
+
+function quoteWithoutAttribution(text, project, bullet) {
+  const repoUrl = `https://github.com/${project}`;
+  // GitHub changelogs can use an /issues/ URL for an attributed pull request.
+  // Recognize that spelling only with the matching terminal commit citation.
+  const linked = bullet && /[ \t]+\(\[#([1-9]\d{0,8})\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/[1-9]\d{0,8})\)\)[ \t]+\(\[([a-f0-9]{7,40})\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f0-9]{40})\)\)$/u.exec(text);
+  if (linked) {
+    const [, number, referenceUrl, abbreviation, commitUrl] = linked;
+    if ((referenceUrl === `${repoUrl}/pull/${number}` || referenceUrl === `${repoUrl}/issues/${number}`) &&
+        commitUrl.startsWith(`${repoUrl}/commit/${abbreviation}`)) return text.slice(0, linked.index).trimEnd();
+  }
+  const pullSuffix = /\s+(?:by @[\w-]+ in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)|\(\[#(\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\)\)\.?)[ \t]*$/u.exec(text);
+  const pullUrl = pullSuffix?.[1] ?? pullSuffix?.[3];
+  if (pullUrl?.startsWith(`${repoUrl}/pull/`) && (!pullSuffix[2] || pullUrl === `${repoUrl}/pull/${pullSuffix[2]}`)) {
+    return text.slice(0, pullSuffix.index).trimEnd();
+  }
+  return text.replace(/\s+\(#\d+\)(?:\s+by @[\w-]+)?$/u, '').trimEnd();
+}
+
+const inlineCodeText = text => text.replace(/(?<![\\`])`([^`\n]+)`(?!`)/gu, '$1');
+
+function safeReleaseQuote(unit, fact) {
+  if (unit.unsupported) return null;
+  const quote = quoteWithoutAttribution(unit.text.trimEnd(), fact.project, unit.bullet);
+  return prose(quote, 6, 240) && !/\s+by @[\w-]+$/u.test(quote) && !scanSensitiveText(quote).length &&
+    fact.reviewedSource.excerpt.includes(quote) ? quote : null;
+}
+
+function restoreInlineQuote(point, fact) {
+  const text = inlineCodeText(point);
+  if (text.length < 6 || text.includes('`')) return null;
+  const matches = releaseQuoteUnits(fact.reviewedSource.excerpt).filter(unit => inlineCodeText(unit.text).includes(text));
+  if (matches.length !== 1) return null;
+  const quote = safeReleaseQuote(matches[0], fact);
+  return quote && inlineCodeText(quote).includes(text) ? quote : null;
+}
+
+// Expand a model's short point only before a fresh public draft has sent its
+// first copy-edit. Every returned quote must remain a byte-exact substring of
+// both the full official note and the approved excerpt signed by the site.
+export function completePublicNewsQuotes(brief, facts) {
+  if (!isPublicNewsBrief(brief)) return null;
+  const sections = reviewFacts(brief, facts).map((fact, index) => {
+    const body = fact.releaseBody;
+    if (typeof body !== 'string' || hashText(body) !== fact.releaseBodyHash) return null;
+    const units = releaseQuoteUnits(body);
+    const section = brief.sections[index];
+    const evidence = section.evidence.map(point => {
+      const matches = units.filter(unit => unit.text.includes(point));
+      if (matches.length !== 1) return null;
+      const quote = safeReleaseQuote(matches[0], fact);
+      return quote && quote.includes(point) && body.includes(quote) ? quote : null;
+    });
+    if (evidence.some(point => point === null)) return null;
+    const comparable = evidence.map(normalized);
+    if (comparable.some((point, i) => comparable.some((other, j) => j !== i && other.includes(point)))) return null;
+    return { ...section, evidence };
+  });
+  if (sections.some(section => section === null)) return null;
+  const { digest: _original, ...article } = brief;
+  const completed = { ...article, sections };
+  return { ...completed, digest:hashObject(completed) };
 }
 
 export function requestNewsNotes(model, { objective, facts, privateSourceScope, legacyReaderReview = false }) {

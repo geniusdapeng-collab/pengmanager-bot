@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { json } from '../src/bot/core-store.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, isNewsBrief, publicNewsEditorialIssues, requestNewsCopyReview, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, completePublicNewsQuotes, isNewsBrief, publicNewsEditorialIssues, requestNewsCopyReview, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
 
 const now = Date.parse('2026-06-04T03:00:00Z');
 const objective = '每天整理 AI BOT 的新进展，写一篇图文';
@@ -209,4 +209,113 @@ test('LangGraph guidance requires the full executable command and binds only can
   let input;
   await requestNewsNotes({ completeTask(request) { input = JSON.parse(request.messages[1].content); } }, { objective, facts: [source] });
   assert.deepEqual(input.sources[0].editorialContext, [context]);
+});
+
+function completeQuotes(body, points, approvedExcerpt = body) {
+  const source = { ...fact, releaseBody:body, releaseBodyHash:hashText(body),
+    reviewedSource:{ ...fact.reviewedSource, excerpt:approvedExcerpt, sha256:hashText(approvedExcerpt) } };
+  const draft = make([source], { ...copy, sections:[{ ...copy.sections[0], points }] });
+  assert.ok(draft);
+  return { draft, completed:completePublicNewsQuotes(draft, [source]) };
+}
+
+test('public quotes retain the complete official condition, exception, and bound before copy review', () => {
+  const full = [
+    'Before starting the worker, disable local launch to prevent subprocess creation.',
+    'Show the approval label after disabling the option from an individual permission setting.',
+    'Show why settings fail without exposing internal request details.',
+  ];
+  const pointList = ['prevent subprocess creation', 'Show the approval label', 'Show why settings fail'];
+  const pull = 'https://github.com/' + project + '/pull/42';
+  const body = `# Changes\n- ${full[0]}\n- ${full[1]} ([#42](${pull})).\n- ${full[2]} by @author in ${pull}` +
+    `\n### Git log since previous tag\n- [\`abcdef0\`](https://github.com/${project}/commit/abcdef0) ${pointList[0]}`;
+  const { draft, completed } = completeQuotes(body, pointList);
+  assert.ok(isNewsBrief(completed));
+  assert.notEqual(completed.digest, draft.digest);
+  assert.deepEqual(completed.sections[0].evidence, full);
+  assert.deepEqual(completed.sources, draft.sources);
+  assert.deepEqual(completed.figure, draft.figure);
+  assert.deepEqual(draft.sections[0].evidence, pointList);
+  assert.equal(completePublicNewsQuotes(completed, [{ ...fact, releaseBody:body, releaseBodyHash:hashText(body),
+    reviewedSource:{ ...fact.reviewedSource, excerpt:body, sha256:hashText(body) } }]).digest, completed.digest);
+});
+
+test('a simple soft-wrapped official condition preserves its original line break', () => {
+  const quote = 'Show the confirmation when the reviewer finishes\n  and only if a matching receipt exists.';
+  const { completed } = completeQuotes('- ' + quote + '\n- Keep the initial state on all other requests.', ['Show the confirmation']);
+  assert.deepEqual(completed.sections[0].evidence, [quote]);
+});
+
+test('public quotes strip a terminal same-repository change reference and matching canonical commit citation', () => {
+  const repoUrl = 'https://github.com/' + project;
+  const commit = '6a088afb1efe40e371646006407641e80ae3bd8d';
+  const opening = 'Replay Chat Completions handoffs';
+  const full = opening + '  with `null` reasoning content only when the input filter clears it.';
+  for (const [path, label] of [['issues', commit.slice(0, 7)], ['pull', commit]]) {
+    const suffix = `([#6254](${repoUrl}/${path}/6254)) ([${label}](${repoUrl}/commit/${commit}))`;
+    const { completed } = completeQuotes(`- ${full} ${suffix}`, [opening]);
+    assert.deepEqual(completed.sections[0].evidence, [full], path);
+    assert.equal(completeQuotes(`${full} ${suffix}`, [opening]).completed, null, 'citations in prose are retained');
+  }
+});
+
+test('malformed, shared, or substantive links remain ineligible for public quotes', () => {
+  const repoUrl = 'https://github.com/' + project;
+  const otherRepo = 'https://github.com/other/agent-sdk';
+  const commit = '6a088afb1efe40e371646006407641e80ae3bd8d';
+  const point = 'Replay Chat Completions handoffs';
+  const reference = `([#6254](${repoUrl}/issues/6254))`;
+  const revision = `([6a088af](${repoUrl}/commit/${commit}))`;
+  for (const suffix of [
+    reference,
+    `${reference} ${revision} only in the original deployment.`,
+    `${reference.replace('#6254', '#6255')} ${revision}`,
+    `${reference.replace('#6254', 'configuration #6254')} ${revision}`,
+    `${reference.replace(repoUrl, otherRepo)} ${revision}`,
+    `${reference} ${revision.replace(repoUrl, otherRepo)}`,
+    `${reference} ${revision.replace('[6a088af]', '[6a088aa]')}`,
+    `${reference} ${revision.replace(commit, commit.slice(0, 7))}`,
+    `${reference} ${revision.replace(commit, commit + '?plain=1')}`,
+    `([#6255](${repoUrl}/pull/6254))`,
+    `only with [this setting](${repoUrl}/blob/main/README.md) ${reference} ${revision}`,
+  ]) {
+    assert.equal(completeQuotes(`- ${point} ${suffix}`, [point]).completed, null, suffix);
+  }
+});
+
+test('ambiguous, truncated, oversized, linked, or nested official notes cannot become flattened public quotes', () => {
+  const same = 'Show the confirmation';
+  for (const [body, points, excerpt] of [
+    ['- ' + same + ' after upload.\n- ' + same + ' before retry.', [same]],
+    ['- ' + same + ' and preserve a specific condition.', [same], '- ' + same],
+    ['- ' + same + ' and ' + 'x'.repeat(250), [same]],
+    ['- ' + same + ' only after [review](https://example.org).', [same]],
+    ['- ' + same + '\n  - Only when the reviewer has signed.', [same]],
+    ['- ' + same + ' only after approval.', [same, 'only after approval']],
+    ['```text\n' + same + ' after approval.\n```', [same]],
+  ]) {
+    assert.equal(completeQuotes(body, points, excerpt).completed, null);
+  }
+});
+
+test('initial public author recovery only reconciles unique inline-code punctuation to the literal source', () => {
+  const items = ['Add billable units to the usage view only when spend recording is enabled.',
+    'Add the `gateway_budget` field only for an active user limit.'];
+  const body = '# Changes\n' + items.map(item => '- ' + item).join('\n');
+  const source = { ...fact, releaseBody:body, releaseBodyHash:hashText(body),
+    reviewedSource:{ ...fact.reviewedSource, excerpt:body, sha256:hashText(body) } };
+  const writerCopy = points => ({ ...copy, sections:[{ ...copy.sections[0], points }] });
+  const build = (points, facts = [source]) => buildNewsBrief({ facts, now, copy:writerCopy(points), restorePublicQuoteDelimiters:true });
+  const mismatched = ['Add `billable units` to the usage view', 'Add the gateway_budget field'];
+  assert.equal(make([source], writerCopy(mismatched)), null, 'published and other callers retain strict literal quote behavior');
+  const reconciled = build(mismatched);
+  assert.deepEqual(reconciled.sections[0].evidence, items);
+  assert.equal(completePublicNewsQuotes(reconciled, [source]).digest, reconciled.digest);
+  for (const point of ['Add `invoiced units` to the usage view', 'Add `Billable units` to the usage view',
+    'Add `billable  units` to the usage view', 'Add `billable units` to the usage-view', 'Add `billable units to the usage view']) {
+    assert.equal(build([point]), null);
+  }
+  const ambiguous = body + '\n- Add billable units to the usage view when metering is imported.';
+  assert.equal(build([mismatched[0]], [{ ...source, reviewedSource:{ ...source.reviewedSource,
+    excerpt:ambiguous, sha256:hashText(ambiguous) } }]), null);
 });
