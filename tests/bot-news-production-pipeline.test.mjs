@@ -7,7 +7,7 @@ import { createBotCore } from '../src/bot/core.mjs';
 import { DAY, fail } from '../src/bot/core-store.mjs';
 import { createDaemon } from '../src/bot/daemon.mjs';
 import { createMeter } from '../src/bot/meter.mjs';
-import { buildNewsBrief, requestNewsCopyReview } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, requestNewsCopyReview, requestNewsNotes } from '../src/bot/news-brief.mjs';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
@@ -335,5 +335,96 @@ for (const { outcome, fromCheckpoint, missingReceipt } of [
     assert.equal(result.state, replayed ? 'waiting_input' : 'needs_reconcile');
     assert.equal(calls, initialCosts.length);
     assert.deepEqual(core.listCosts(owner, mandateId).map(cost => cost.state), initialCosts);
+  });
+}
+
+for (const scenario of ['fresh', 'source outage', 'legacy unsigned incomplete', 'settled writer delimiter']) {
+  test(`public source quote context is verified across the ${scenario} draft checkpoint`, async t => {
+    let now = start, writes = 0, reviews = 0, posts = 0, reads = 0;
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), 'public-quote-context-'));
+    const site = createNewsSubmission({ directory, origin, clock:() => now, async send(_target, body) {
+      posts++;
+      const order = JSON.parse(body);
+      assert.deepEqual(order.brief.sections[0].evidence, [official]);
+      return { status:200, type:'application/json', body:JSON.stringify({ schema:'pengmanager.news-receipt/v1',
+        mandateId:order.mandateId, taskId:order.taskId, briefHash:hashObject(order.brief), state:'accepted',
+        cost:{ currency:'CNY', state:'pending' } }) };
+    } });
+    const core = createBotCore({ mode:'real', clock:() => now, journal:createJournal(), readNewsOrder:site.readOrder });
+    t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
+    const { taskId, mandateId } = core.createQuickTask({ objective, requestId:'quote-context-' + scenario.replaceAll(' ', '-') }, owner);
+    const key = site.describe(mandateId, true);
+    core.configureNewsSite(mandateId, { origin, expectedRevision:1, idempotencyKey:'bind-quote-context' },
+      { origin, fingerprint:key.fingerprint, reviewLimitMinor:0 }, owner);
+    const official = 'Only after the saved cursor is committed, a disconnected job can continue without restarting.';
+    const reviewedExcerpt = '# Changes\n- ' + official;
+    const identity = identifySourceCandidate({ sourceUrl, text:reviewedExcerpt, sourceExcerpt:reviewedExcerpt });
+    const selected = 'a disconnected job can continue';
+    const qualifiedFact = { ...fact, text:reviewedExcerpt, claimId:identity.id, sourceDigest:identity.sourceDigest,
+      reviewedSource:{ ...fact.reviewedSource, claimId:identity.id, excerpt:reviewedExcerpt, sha256:hashText(reviewedExcerpt) } };
+    const authorPoint = scenario === 'settled writer delimiter' ? 'a `disconnected job` can continue' : selected;
+    const notes = { ...copy, readerGuide, sections:[{ ...copy.sections[0], claimId:qualifiedFact.claimId, points:[authorPoint] }] };
+    const first = core.claim({ taskId }, worker);
+    let leased = first;
+    if (scenario === 'legacy unsigned incomplete') {
+      const newsBrief = buildNewsBrief({ facts:[qualifiedFact], now:start, copy:notes });
+      leased = core.checkpoint({ id:first.id, epoch:first.epoch, output:{ newsBrief, reviewedNewsDigest:newsBrief.digest,
+        newsReaderReviewVersion:1, newsReaderReview:{ digest:newsBrief.digest, issues:[] } } }, worker);
+    }
+    let meter, model, writerCalls = 0;
+    if (scenario === 'settled writer delimiter') {
+      const endpoint = 'https://model.example.test/v1';
+      meter = createMeter({ core, dataDir:directory, mode:'real', endpoint,
+        pricing:{ currency:'CNY', reference:'fixture-price', inputPerMillion:1, cacheHitPerMillion:1, outputPerMillion:1 },
+        async fetchImpl() {
+          writerCalls++;
+          return Response.json({ id:'fixture-settled-writer', model:TEXT_PRIMARY_MODEL.officialModelId,
+            choices:[{ finish_reason:'stop', message:{ role:'assistant', content:JSON.stringify(notes) } }],
+            usage:{ prompt_tokens:8, completion_tokens:5, total_tokens:13 } });
+        } });
+      model = new ModelDispatcher({ apiKey:'fixture-test-key', baseUrl:endpoint, fetchImpl:(...args) => meter.fetch(...args) });
+      leased = core.checkpoint({ id:first.id, epoch:first.epoch, output:{ newsReaderReviewVersion:1 } }, worker);
+      await meter.run(leased, worker, () => requestNewsNotes(model, { objective, facts:[qualifiedFact] }));
+      assert.equal(core.listCosts(owner, mandateId)[0].state, 'settled');
+    }
+    const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, newsSite:site, perRequestMetering:true,
+      readNewsFacts:async () => [qualifiedFact], native:{ mode:'real', resolveClaims:async () => [qualifiedFact],
+        composeNewsNotes(input) { writes++; return model ? requestNewsNotes(model, input) : { value:notes }; },
+        readNewsCopyReviewSources({facts}) {
+          reads++;
+          if (scenario === 'source outage' && reads === 1) fail(503, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE', 'Fixture release unavailable.');
+          return facts.map(row => ({ ...row, releaseBody:reviewedExcerpt, releaseBodyHash:hashText(reviewedExcerpt) }));
+        },
+        reviewNewsNotes({ brief }) {
+          reviews++;
+          assert.deepEqual(brief.sections[0].evidence, [official]);
+          return { value:{ ...notes, sections:[{ ...notes.sections[0], points:brief.sections[0].evidence }],
+            readerReview:{ ...approvedReaderReview, prerequisiteEvidence:[{ evidenceIndex:0, quote:official }] } } };
+        } } });
+    const work = () => runBotStep(core, operations, leased, worker);
+    let result = await (meter ? meter.run(leased, worker, work) : work());
+    if (scenario === 'settled writer delimiter') {
+      assert.equal(writerCalls, 1);
+      assert.equal(core.listCosts(owner, mandateId).filter(row => row.provider !== 'signed_editorial_submission').length, 1);
+    }
+    if (scenario === 'source outage') {
+      assert.equal(result.output.code, 'NEWS_COPY_REVIEW_SOURCE_UNAVAILABLE');
+      assert.equal(result.output.newsQuoteContext, 'pending');
+      assert.equal(reviews, 0);
+      now = result.dueAt;
+      result = await runBotStep(core, operations, core.claim({ taskId }, worker), worker);
+    }
+    if (scenario === 'legacy unsigned incomplete') {
+      assert.equal(result.state, 'waiting_input');
+      assert.equal(result.output.code, 'NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED');
+      assert.deepEqual(result.output.newsBrief.sections[0].evidence, [selected]);
+      assert.equal(writes + reviews + posts, 0);
+    } else {
+      assert.equal(writes, 1);
+      assert.equal(reviews, 1);
+      assert.equal(posts, 1);
+      assert.equal(result.output.newsQuoteContext, 'complete');
+      assert.deepEqual(site.readOrder(mandateId, taskId).brief.sections[0].evidence, [official]);
+    }
   });
 }
