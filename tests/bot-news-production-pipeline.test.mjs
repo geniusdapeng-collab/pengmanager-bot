@@ -287,11 +287,12 @@ for (const { title, firstGuide, firstReview, repairedReview, issue, expectedPost
   });
 }
 
-for (const { outcome, fromCheckpoint } of [
+for (const { outcome, fromCheckpoint, missingReceipt } of [
   { outcome:'settled', fromCheckpoint:false }, { outcome:'settled', fromCheckpoint:true },
   { outcome:'unknown', fromCheckpoint:false }, { outcome:'unmatched', fromCheckpoint:false },
+  { outcome:'settled', fromCheckpoint:false, missingReceipt:true },
 ]) {
-  test(`a pre-upgrade public copyedit (${outcome}, restored=${fromCheckpoint}) preserves its dispatch boundary`, async t => {
+  test(`a pre-upgrade public copyedit (${outcome}, restored=${fromCheckpoint}, missingReceipt=${Boolean(missingReceipt)}) preserves its dispatch boundary`, async t => {
     const directory = mkdtempSync(join(realpathSync(tmpdir()), 'reader-review-upgrade-'));
     let now = start;
     const core = createBotCore({ mode:'real', clock:() => now, journal:createJournal() });
@@ -319,7 +320,9 @@ for (const { outcome, fromCheckpoint } of [
     if (outcome === 'settled') await original();
     if (outcome === 'unknown') await assert.rejects(original(), { code:'MODEL_NETWORK_UNKNOWN' });
     const initialCosts = outcome === 'unmatched' ? [] : [outcome];
-    assert.deepEqual(core.listCosts(owner, mandateId).map(cost => cost.state), initialCosts);
+    const priorCosts = core.listCosts(owner, mandateId);
+    assert.deepEqual(priorCosts.map(cost => cost.state), initialCosts);
+    if (missingReceipt) rmSync(join(directory, 'provider-receipts', priorCosts[0].id + '.json'));
 
     if (outcome !== 'unknown') now += 200;
     const resumed = outcome === 'unknown' ? checkpoint : core.claim({ taskId }, worker);
@@ -327,8 +330,9 @@ for (const { outcome, fromCheckpoint } of [
       native:{ mode:'real', resolveClaims:async () => [fact], composeNewsNotes:assert.fail,
         readNewsCopyReviewSources:() => facts, reviewNewsNotes:input => requestNewsCopyReview(model, input) } });
     const result = await meter.run(resumed, worker, () => runBotStep(core, operations, resumed, worker));
-    assert.equal(result.output.code, outcome === 'settled' ? 'NEWS_PUBLICATION_TARGET_REQUIRED' : 'ORIGINAL_COST_RECONCILIATION_REQUIRED');
-    assert.equal(result.state, outcome === 'settled' ? 'waiting_input' : 'needs_reconcile');
+    const replayed = outcome === 'settled' && !missingReceipt;
+    assert.equal(result.output.code, replayed ? 'NEWS_PUBLICATION_TARGET_REQUIRED' : 'ORIGINAL_COST_RECONCILIATION_REQUIRED');
+    assert.equal(result.state, replayed ? 'waiting_input' : 'needs_reconcile');
     assert.equal(calls, initialCosts.length);
     assert.deepEqual(core.listCosts(owner, mandateId).map(cost => cost.state), initialCosts);
   });

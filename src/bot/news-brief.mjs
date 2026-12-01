@@ -360,7 +360,14 @@ export async function requestNewsCopyReview(model, { objective, brief, facts, ed
   if (matched.length !== 1 || matched[0].receipt.state !== 'settled') {
     fail(409, 'ORIGINAL_COST_RECONCILIATION_REQUIRED', 'A pre-upgrade public copy edit requires its original settled provider receipt.');
   }
-  return matched[0].prepared.execute();
+  try {
+    return await matched[0].prepared.execute();
+  } catch (error) {
+    if (['ORIGINAL_COST_RECONCILIATION_REQUIRED', 'PROVIDER_RECEIPT_CHANGED', 'COST_IDEMPOTENCY_CONFLICT'].includes(error.cause?.code)) {
+      fail(409, 'ORIGINAL_COST_RECONCILIATION_REQUIRED', 'The matched pre-upgrade cost needs its original provider response.');
+    }
+    throw error;
+  }
 }
 
 export function isNewsBrief(value) {
