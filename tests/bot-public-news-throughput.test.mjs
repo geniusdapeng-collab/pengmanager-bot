@@ -77,7 +77,8 @@ test('two public model transports overlap and the ordinary private task settles 
   const sends = [];
   let activePublic = 0;
   let peakPublic = 0;
-  const meter = buildMeter(async (_url, { body }) => {
+  const meter = buildMeter(async (url, { body }) => {
+    assert.equal(url, model.chatEndpoint);
     const slot = meter.publicNewsSlot();
     const id = 'fixture-response-' + sends.length;
     sends.push({ id, slot, wire: digest(body) });
@@ -91,14 +92,20 @@ test('two public model transports overlap and the ordinary private task settles 
     return response(body, id);
   });
   const model = createBotTextModel({ apiKey: 'fixture-only', modelEndpoint: endpoint, meter, publicNewsWorkers: 2 });
+  const disabledModel = createBotTextModel({ apiKey: 'fixture-only', modelEndpoint: endpoint, meter });
+  assert.equal(typeof disabledModel.health, 'function');
+  assert.equal(disabledModel.chatEndpoint, endpoint + '/chat/completions');
+  assert.equal(model.chatEndpoint, disabledModel.chatEndpoint);
   const daemon = createDaemon({ core, operations: { mode: 'real' }, sources: { poll() {} }, ctx: system, meter, publicNewsWorkers: 2,
     notify() {}, logger: { error(...error) { assert.fail(error.join(' ')); } },
     async runStep(ledger, _operations, step, actor) {
       const slot = meter.publicNewsSlot();
       slots.set(step.taskId, slot);
-      const firstResponse = await model.completeTask(request);
-      // The exact same work in one lease must read the receipt rather than send.
-      assert.equal((await model.completeTask(request)).responseId, firstResponse.responseId);
+      const firstResponse = slot === undefined ? await model.completeTask(request) : await (await model.prepareTask(request)).execute();
+      // Legacy review recovery matches the original endpoint and wire hash before replay.
+      const prepared = await model.prepareTask(request);
+      assert.equal(prepared.wireSha256, firstResponse.wireSha256);
+      assert.equal((await prepared.execute()).responseId, firstResponse.responseId);
       ledger.report({ id: step.id, epoch: step.epoch, status: 'waiting_input', output: { code: 'FIXTURE_COMPLETE' } }, actor);
       if (slot === undefined) ordinarySettled.resolve();
     } });

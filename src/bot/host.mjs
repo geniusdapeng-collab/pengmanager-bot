@@ -34,15 +34,18 @@ export function createBotTextModel({ apiKey, modelEndpoint, meter, publicNewsWor
   const ordinary = createClient();
   const publicClients = Array.from({ length: publicNewsWorkerCount(publicNewsWorkers) }, createClient);
   if (!publicClients.length) return ordinary;
+  function selectedClient() {
+    const slot = meter.publicNewsSlot();
+    if (slot === undefined) return ordinary;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= publicClients.length) {
+      throw new Error("The public news model slot is outside the configured range.");
+    }
+    return publicClients[slot];
+  }
   return {
-    completeTask(request) {
-      const slot = meter.publicNewsSlot();
-      if (slot === undefined) return ordinary.completeTask(request);
-      if (!Number.isInteger(slot) || slot < 0 || slot >= publicClients.length) {
-        throw new Error("The public news model slot is outside the configured range.");
-      }
-      return publicClients[slot].completeTask(request);
-    },
+    get chatEndpoint() { return ordinary.chatEndpoint; },
+    prepareTask: request => selectedClient().prepareTask(request),
+    completeTask: request => selectedClient().completeTask(request),
   };
 }
 

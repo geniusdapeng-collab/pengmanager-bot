@@ -132,6 +132,14 @@ export class DeepSeekAdapter {
     return this.dispatcher;
   }
 
+  get chatEndpoint() {
+    return this.#dispatcher().chatEndpoint;
+  }
+
+  prepareTask(options) {
+    return this.#dispatcher().prepareTask(options);
+  }
+
   async health() {
     const configured = Boolean(this.apiKey || process.env.DEEPSEEK_API_KEY || process.env.LLM_API_KEY);
     const url = new URL(this.baseUrl);
