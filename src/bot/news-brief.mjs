@@ -313,7 +313,7 @@ export async function readNewsCopyReviewSources({ brief, facts, fetchImpl = fetc
   }));
 }
 
-export async function requestNewsCopyReview(model, { objective, brief, facts, editorialNotes, legacyReaderReview = false, readOriginalCopy }) {
+export function requestNewsCopyReview(model, { objective, brief, facts, editorialNotes, legacyReaderReview = false, readOriginalCopy }) {
   if (typeof model?.completeTask !== 'function') throw new Error('News copy review requires a configured editorial model.');
   const sources = reviewFacts(brief, facts).map((fact, i) => {
     if (typeof fact.releaseBody !== 'string' || !fact.releaseBody.trim() || hashText(fact.releaseBody) !== fact.releaseBodyHash) {
@@ -347,6 +347,10 @@ export async function requestNewsCopyReview(model, { objective, brief, facts, ed
     fail(409, 'ORIGINAL_COST_RECONCILIATION_REQUIRED', 'The original public copy review cannot be matched to the current model transport.');
   }
 
+  return replayNewsCopyReview(model, request, guide, storedGuide, readOriginalCopy);
+}
+
+async function replayNewsCopyReview(model, request, guide, storedGuide, readOriginalCopy) {
   // A first review used publicCopy's field order. A previously resumed review
   // used the checkpoint's sorted order. Only a durable exact match may replay.
   const freshGuide = guide && { audience:guide.audience, problem:guide.problem, verification:guide.verification,
