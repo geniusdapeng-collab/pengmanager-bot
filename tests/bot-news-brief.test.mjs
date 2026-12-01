@@ -138,7 +138,12 @@ test('writer and independent copy review receive the same public evidence and lo
     assert.match(system, /有助于验证来源所述变化时才写示例。正文示例和操作卡各步须对应官方证据/u);
     assert.match(system, /请维护者在适用版本的测试环境直接核验，缺少可观察记录时标待核实。下游处置规则须有明确来源/u);
     assert.match(system, /同仓且发布说明已引用的已合并 PR/u);
+    assert.match(system, /标题、导语和操作卡只解决这个决定/u);
   }
+  assert.doesNotMatch(requests[0].messages[0].content, /readerReview/u);
+  assert.match(requests[1].messages[0].content, /readerReview:\{situation,decision,prerequisites,prerequisiteEvidence/u);
+  assert.match(requests[1].messages[0].content, /可观察结果能否直接回答标题和导语的问题/u);
+  assert.match(requests[1].messages[0].content, /权限、设备或配置是否已写明，并得到相应官方材料支持/u);
   const [draftInput, reviewInput] = requests.map(request => JSON.parse(request.messages[1].content));
   assert.deepEqual(draftInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt, excerpt }]);
   assert.deepEqual(reviewInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt,

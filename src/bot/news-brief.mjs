@@ -11,6 +11,7 @@ const PRIVATE_SCHEMA = 'pengmanager.private-news-brief/v1';
 const PRIVATE_COPY_REQUIREMENTS = '逐项对照 objective 明确要求交付的内容，检查每项在正文中是否得到回答，并补齐有原文支持的缺项。原文未说明的所需信息，按委托要求标注待核实并写清缺少什么依据。区分已记录的结果与建议执行的验证。按本次委托选取适用项目，不添加其他委托的栏目。';
 const PUBLIC_READER_REQUIREMENTS = [
   '官网稿要回答一个值得读者解决的具体问题。写清适用对象、环境、权限和版本边界，解释变化省去了哪一步。面向非技术读者时先解释实际影响，再保留理解适用范围所需的技术名词。材料不足时收窄范围，不能用同一句功能反复凑长或把假设例子写成实测。',
+  '开头两句写具体岗位在一件日常任务里卡在哪里，以及接下来要作什么决定。标题、导语和操作卡只解决这个决定。卡片可以写准备和核验，但只给一个决定性的观察结果，使读者能判断该继续、停下还是交给谁确认。',
   '网站需要通用名称时，采用准确的中文用途名称，只有实际用途相符才可称为“这套 Python 智能体开发工具包”。完整仓库身份通过已核验的来源链接和原引语展示。正文、标题和操作卡中禁止把通用名称拼上仓库或包名后缀，也不能把这类替换塞进命令。若无法原样写出可运行命令，请陈述如何核对依赖清单或请维护者提供实际版本。',
   '发行说明未列出某项变化，只能写“发行说明未列出”或“当前依据未说明”。除非原文明确支持，不能从未提及推断功能未改、只有这些改动、别的环境不受影响，或隐私条件已经满足。写清结论来自哪一条发行说明或哪一个合并记录。',
   '可操作验证要有完整命令、界面路径或核对动作。命令的程序名、参数、输入和可能为空的字段按官方材料核对。证据不足时省略不完整的命令并说清边界。给出预期结果以及失败或缺值时如何处理。',
@@ -21,6 +22,13 @@ const PUBLIC_READER_REQUIREMENTS = [
 ].join(' ');
 const COPY_JSON = '{title,intro,sections:[{claimId,heading,body,points:[string]}]}';
 const PUBLIC_COPY_JSON = '{title,intro,sections:[{claimId,heading,body,points:[string]}],readerGuide:{audience,problem,steps:[{instruction,evidenceIndex}],verification}}';
+const PUBLIC_REVIEW_JSON = PUBLIC_COPY_JSON.slice(0, -1) + ',readerReview:{situation,decision,prerequisites,prerequisiteEvidence:[{evidenceIndex,quote}]}}';
+const PUBLIC_READER_REVIEW = '对你返回的成稿独立填写 readerReview。situation 检查开头的岗位、具体任务及待作决定。decision 检查完成图中核验所得的可观察结果能否直接回答标题和导语的问题。prerequisites 检查行动所需的权限、设备或配置是否已写明，并得到相应官方材料支持。每项只填 pass、fail 或 unknown。前置条件通过时在 prerequisiteEvidence 逐项给至多三条原文短引句，每条 6–240 字符，evidenceIndex 指对应来源，quote 从它的 releaseBody 或已核对 PR 中原样摘录。若该核验只需本期版本，给出支持核验动作的原句。未通过时可以给空数组。缺少资料时收窄行动或标 unknown，不能用旁支功能的说明代替所问行为的回执。';
+const READER_REVIEW_ISSUES = {
+  situation:'PUBLIC_NEWS_READER_SITUATION_UNCLEAR',
+  decision:'PUBLIC_NEWS_READER_DECISION_MISMATCH',
+  prerequisites:'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED',
+};
 const SHA = /^[a-f0-9]{64}$/u;
 const WEEK = 7 * 86400000;
 const normalized = text => text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -127,6 +135,25 @@ export function publicNewsEditorialIssues(brief) {
     issues.push('PUBLIC_NEWS_INCOMPLETE_LANGGRAPH_COMMAND');
   }
   return issues;
+}
+
+function hasPrerequisiteEvidence(row, sources) {
+  if (!row || Object.keys(row).length !== 2 || !Number.isInteger(row.evidenceIndex) ||
+      typeof row.quote !== 'string' || row.quote !== row.quote.trim() || row.quote.length < 6 || row.quote.length > 240) return false;
+  const source = sources[row.evidenceIndex];
+  return Boolean(source && [source.releaseBody, ...(source.editorialContext ?? []).flatMap(({ title, body }) => [title, body])]
+    .some(text => typeof text === 'string' && text.includes(row.quote)));
+}
+
+export function publicNewsReaderReviewIssues(review, sources = []) {
+  const checks = Object.entries(READER_REVIEW_ISSUES);
+  if (!review || Object.keys(review).length !== checks.length + 1 || !Array.isArray(review.prerequisiteEvidence) ||
+      checks.some(([key]) => !Object.hasOwn(review, key) || !['pass', 'fail', 'unknown'].includes(review[key]))) {
+    return ['PUBLIC_NEWS_READER_REVIEW_MISSING'];
+  }
+  const evidence = review.prerequisiteEvidence;
+  const sourced = evidence.length > 0 && evidence.length <= 3 && evidence.every(row => hasPrerequisiteEvidence(row, sources));
+  return checks.filter(([key]) => review[key] !== 'pass' || (key === 'prerequisites' && !sourced)).map(([, code]) => code);
 }
 
 function editorContext(fact) {
@@ -304,10 +331,10 @@ export function requestNewsCopyReview(model, { objective, brief, facts, editoria
       '涉及权限或目录时写清主体、参照范围与例外。区分父代理的工作目录（parent agent’s working directory）、Git 工作树和文件系统的上一级目录（parent directory），沿用原文的实体和层级。条件句中的默认值、例外覆盖及触发条件须保持准确。',
       (brief.schema === PRIVATE_SCHEMA ? '保留官方项目和功能名称。' : '官方项目和功能原名保留在逐字引语，正文遵循公开命名要求。') +
         '未测量的性能影响写为未知。可选项或支持项不可写为必须。标题和导语只概括本稿选取的更新。有明确依据才归纳整个版本的重点。建议注明可由谁在什么条件下检查什么，不得写成已验证的结果。以上例子只用于识别语义，不能成为其他发行说明的事实。',
-      'Return only JSON ' + (brief.schema === PRIVATE_SCHEMA ? COPY_JSON : PUBLIC_COPY_JSON) +
+      'Return only JSON ' + (brief.schema === PRIVATE_SCHEMA ? COPY_JSON : PUBLIC_REVIEW_JSON) +
         '. Write natural, specific Chinese. Include the original sections in the supplied order. Copy each claimId and its points array verbatim in the same order; these quotes and their counts are frozen. Use complete release context to interpret the quoted changes. Cover only those changes. No new evidence, charts, URLs, Markdown, review comments or fields outside the response schema.',
       '标题 4–120 字符，导语 12–750 字符，每个小标题 3–120 字符，每段正文 35–3000 字符。',
-      brief.schema === PRIVATE_SCHEMA ? PRIVATE_COPY_REQUIREMENTS : PUBLIC_READER_REQUIREMENTS,
+      brief.schema === PRIVATE_SCHEMA ? PRIVATE_COPY_REQUIREMENTS : PUBLIC_READER_REQUIREMENTS + '\n' + PUBLIC_READER_REVIEW,
     ].join('\n') },
     { role: 'user', content: JSON.stringify({ objective, title: brief.title, intro: brief.intro, sources, editorialNotes,
       ...(brief.readerGuide ? { readerGuide: brief.readerGuide } : {}) }) },
