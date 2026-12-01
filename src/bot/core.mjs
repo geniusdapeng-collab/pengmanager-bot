@@ -46,7 +46,7 @@ const QUEUE_AGE_MS = 60 * 60_000;
 const QUEUE_DEADLINE_MS = 4 * 60 * 60_000;
 
 export function createBotCore({
-  dbPath = ':memory:', clock = Date.now, mode = 'fixture', channels, journal = null, recoveryMode = false, geoPreflight, readProviderReceipt, readNewsPublication, readNewsOrder, providerQuotaFingerprint, readTruncatedRevision,
+  dbPath = ':memory:', clock = Date.now, mode = 'fixture', channels, journal = null, recoveryMode = false, geoPreflight, readProviderReceipt, readNewsPublication, readNewsOrder, providerQuotaFingerprint, readTruncatedRevision, publicNewsSite,
 } = {}) {
   if (typeof clock !== 'function') fail(422, 'INVALID_CLOCK', 'A synchronous clock function is required.');
   modeOf(mode);
@@ -770,6 +770,19 @@ export function createBotCore({
     return expired.length + expiredTasks.length;
   }
 
+  function isPublicNewsDiscovery(step, task, mandate) {
+    if (!publicNewsSite || step.kind !== 'discover' ||
+        !(task.trigger_key === 'quick-task:initial' || /^schedule:\d+$/u.test(task.trigger_key))) return false;
+    const config = parse(mandate.config);
+    const binding = config.trustScope.newsSite;
+    if (binding?.origin !== publicNewsSite.origin || !/^[a-f0-9]{64}$/u.test(binding?.fingerprint ?? '') ||
+        task.title !== config.objective || !newsBriefContract(config)?.publicationRequested) return false;
+    const goals = parse(task.commitments);
+    return goals.some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') &&
+      goals.some(goal => goal.outcome === 'public' && (!goal.channelId || goal.channelId === 'official-site')) &&
+      effects.contentCostAuthorized(step, task, mandate) && publicNewsSite.fingerprint(mandate.id) === binding.fingerprint;
+  }
+
   function claim(input = {}, auth) {
     const ctx = identity(auth, WORK_ROLES);
     object(input, 'claim');
@@ -781,16 +794,22 @@ export function createBotCore({
     const taskId = input.taskId === null || input.taskId === undefined ? null : identifier(input.taskId, 'taskId');
     const adminOnly = input.adminOnly === true;
     const newsOnly = input.newsOnly === true;
+    const newsLane = input.newsLane;
     if (adminOnly && (ctx.role !== 'reviewer' || !taskId)) fail(403, 'ADMIN_REVIEW_NOT_AUTHORIZED', 'Administrative review requires its exact dedicated task.');
     if (newsOnly && (ctx.role !== 'worker' || usable.some(kind => kind !== 'discover'))) {
       fail(403, 'NEWS_WORK_KIND_DENIED', 'Additional news workers may only claim discovery steps.');
+    }
+    if (newsLane !== undefined && (mode !== 'real' || !publicNewsSite || ctx.role !== 'worker' ||
+        !['public', 'ordinary'].includes(newsLane) || newsOnly || adminOnly ||
+        newsLane === 'public' && usable.some(kind => kind !== 'discover'))) {
+      fail(403, 'NEWS_WORK_KIND_DENIED', 'Only the configured worker can claim its designated daily publication lane.');
     }
     if (!usable.length) return null;
     return transaction(() => {
       const at = now();
       recoverLeases(ctx, at);
       const kindsSql = usable.map(() => '?').join(', ');
-      const step = get(`SELECT s.* FROM steps s JOIN tasks t ON t.id = s.task_id JOIN mandates m ON t.mandate_id = m.id
+      const candidates = `SELECT s.* FROM steps s JOIN tasks t ON t.id = s.task_id JOIN mandates m ON t.mandate_id = m.id
         WHERE s.scope = ? AND s.kind IN (${kindsSql}) AND s.state = 'queued' AND s.due_at <= ?
         AND (? IS NULL OR t.id = ?)
         AND (? = 0 OR EXISTS (
@@ -829,8 +848,15 @@ export function createBotCore({
           FROM steps d WHERE d.task_id = s.task_id AND d.kind IN ('discover','research') AND d.state = 'succeeded'), 0) DESC,
         COALESCE((SELECT MAX(MIN(100, MAX(0, CAST(json_extract(d.output, '$.queue.modelPriority') AS INTEGER))))
           FROM steps d WHERE d.task_id = s.task_id AND d.kind IN ('discover','research') AND d.state = 'succeeded'), 0) DESC,
-        t.priority DESC, s.due_at, s.rowid LIMIT 1`, ctx.scope, ...usable, at, taskId, taskId, Number(newsOnly),
-      Number(adminOnly), Number(adminOnly), at, at, at - QUEUE_AGE_MS, at + QUEUE_DEADLINE_MS, at - QUEUE_AGE_MS, at - QUEUE_AGE_MS);
+        t.priority DESC, s.due_at, s.rowid`;
+      const args = [ctx.scope, ...usable, at, taskId, taskId, Number(newsOnly),
+        Number(adminOnly), Number(adminOnly), at, at, at - QUEUE_AGE_MS, at + QUEUE_DEADLINE_MS, at - QUEUE_AGE_MS, at - QUEUE_AGE_MS];
+      const step = newsLane === undefined ? get(candidates + ' LIMIT 1', ...args) : all(candidates, ...args).find(candidate => {
+        if (candidate.kind !== 'discover') return newsLane === 'ordinary';
+        const task = taskRow(candidate.task_id, ctx);
+        const mandate = mandateRow(task.mandate_id, ctx);
+        return isPublicNewsDiscovery(candidate, task, mandate) === (newsLane === 'public');
+      });
       if (!step) return null;
       const task = taskRow(step.task_id, ctx);
       const mandate = mandateRow(task.mandate_id, ctx);
@@ -883,7 +909,8 @@ export function createBotCore({
     const mandate = requireLiveTask(task, ctx, step.kind, at);
     if (mode !== 'real' || step.kind !== 'discover' ||
         !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
-        !effects.contentCostAuthorized(step, task, mandate)) {
+        !effects.contentCostAuthorized(step, task, mandate) ||
+        input.requirePublicSite === true && !isPublicNewsDiscovery(step, task, mandate)) {
       fail(403, 'NEWS_SITE_SCOPE_CHANGED', '事实核验须由当前授权的每日资讯执行者发起。');
     }
     return { mandate: mandateView(mandate), task: taskView(task) };

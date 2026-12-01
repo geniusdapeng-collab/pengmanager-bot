@@ -4,6 +4,7 @@ import {
 import { capabilityBinding, capabilityKey, dayBoundary } from './core-plans.mjs';
 import { budgetWindow, createGeoFunding } from './core-geo.mjs';
 import { isPublicNewsBrief } from './news-brief.mjs';
+import { MAX_PUBLIC_NEWS_WORKERS } from './settings.mjs';
 
 const WORK = ['worker', 'reviewer', 'connector', 'system'];
 const READ = ['owner', ...WORK, 'reader'];
@@ -746,11 +747,14 @@ export function createEffectService({
         projectTask(task, ctx);
         return { ...costView(get('SELECT * FROM costs WHERE id = ?', row.id)), execute: false };
       }
-      const next = { ...row, state: 'dispatched', data: json({ ...data, dispatchedAt: at, grantRevision: mandate.version,
+      const lane = input.publicNewsSlot === undefined ? {} : {
+        publicNewsSlot: integer(input.publicNewsSlot, 'publicNewsSlot', 0, MAX_PUBLIC_NEWS_WORKERS - 1),
+      };
+      const next = { ...row, state: 'dispatched', data: json({ ...data, ...lane, dispatchedAt: at, grantRevision: mandate.version,
         revocationEpoch: mandate.revocation_epoch }) };
       durable(ctx, journalKey, 'cost', next, at);
       run("UPDATE costs SET state = 'dispatched', data = ? WHERE id = ?", next.data, row.id);
-      pushEvent(ctx, 'cost.dispatch_recorded', { costId: row.id, reservedMinor: row.reserved, currency: row.currency }, task);
+      pushEvent(ctx, 'cost.dispatch_recorded', { costId: row.id, reservedMinor: row.reserved, currency: row.currency, ...lane }, task);
       return { ...costView(next), execute: true };
     });
   }
