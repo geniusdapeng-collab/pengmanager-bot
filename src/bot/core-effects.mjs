@@ -863,7 +863,7 @@ export function createEffectService({
   return {
     recordCapability, listCapabilities, recordArtifact, recordReview, confirmTarget, recordOwnerSubmission, issuePermit,
     consumePermit, recordEffect, getEffect, recordObservation, getBudget, listCosts, reserveCost, markCostDispatched,
-    settleCost, restoreEffectEntry, effectView, budgetView,
+    settleCost, restoreEffectEntry, effectView, budgetView, contentCostAuthorized,
     releaseGeoTask: geo.releaseForTask, releaseGeoMandate: geo.releaseForMandate,
   };
 }

@@ -875,6 +875,20 @@ export function createBotCore({
     });
   }
 
+  function authorizeNewsDiscovery(input, auth) {
+    const ctx = identity(auth, ['worker']);
+    const at = now();
+    const step = assertLease(rowStep(input.id, ctx), input.epoch, ctx, at);
+    const task = taskRow(step.task_id, ctx);
+    const mandate = requireLiveTask(task, ctx, step.kind, at);
+    if (mode !== 'real' || step.kind !== 'discover' ||
+        !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
+        !effects.contentCostAuthorized(step, task, mandate)) {
+      fail(403, 'NEWS_SITE_SCOPE_CHANGED', '事实核验须由当前授权的每日资讯执行者发起。');
+    }
+    return { mandate: mandateView(mandate), task: taskView(task) };
+  }
+
   function capable(row, at) {
     if (!row) return false;
     const data = parse(row.data);
@@ -1502,11 +1516,11 @@ export function createBotCore({
       tasks: get('SELECT count(*) AS n FROM tasks WHERE scope = ?', ctx.scope).n };
   }
 
-  const { restoreEffectEntry, effectView, budgetView, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
+  const { restoreEffectEntry, effectView, budgetView, contentCostAuthorized, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
   return {
     close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate, configureNewsSite,
     ingestEvent, tick, runToday, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
-    claim, heartbeat, checkpoint, report, recordException, listNotifications, ackNotification,
+    claim, heartbeat, checkpoint, authorizeNewsDiscovery, report, recordException, listNotifications, ackNotification,
     restoreJournal, completeRecovery, ...effectApi,
   };
 }

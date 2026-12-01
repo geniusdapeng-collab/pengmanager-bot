@@ -348,7 +348,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     if (!isNewsBrief(draft)) {
       const reviewFact = chargeReview(core, operations, step, auth);
       const runReview = (input, run) => dispatchNewsModel(operations, () => reviewFact(input, run));
-      facts = await operations.readNewsFacts?.({ mandate, task, step, runReview }) ?? [];
+      facts = await operations.readNewsFacts?.({ mandate, task, step, auth, runReview }) ?? [];
       if (!facts.length) return hold(core, step, auth, operations, {
         state:'retry', code:operations.mode === 'fixture' ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
       });

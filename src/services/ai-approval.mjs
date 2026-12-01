@@ -314,6 +314,21 @@ export function createAiApproval({ directory, origin, model, clock = () => new D
   }
 
   return {
+    async readLocalAttempt(input) {
+      await prepare();
+      const order = aiApprovalWorkOrder(input);
+      assert(!await workerKey(), "AI_APPROVAL_LOCAL_REQUIRED", "此审核回读仅用于应用内审核工位。");
+      const id = order.evidenceHash;
+      const attempt = await readRecord(file(id, "local-attempt"), 4096);
+      const receipt = await readRecord(file(id, "local-result"), 32_768);
+      if (!receipt) return { state: attempt || inFlight.has(id) ? "unresolved" : "unstarted" };
+      assert(receipt.schema === RECEIPT && receipt.actor === "ai-reviewer" && receipt.kind === order.kind &&
+        receipt.subjectId === order.subjectId && receipt.snapshotHash === order.snapshotHash && receipt.evidenceHash === id &&
+        Number.isFinite(Date.parse(receipt.reviewedAt)), "AI_APPROVAL_RECEIPT_INVALID", "应用内审核记录与原工作单不匹配。");
+      verdict({ decision: receipt.decision, findings: receipt.findings, rationale: receipt.rationale }, order);
+      validateProvider(receipt.modelReceipt);
+      return { state: "completed", receipt };
+    },
     async pollExisting(input) {
       await prepare();
       const order = aiApprovalWorkOrder(input);
