@@ -289,9 +289,19 @@ function releaseQuoteUnits(body) {
   return units;
 }
 
-function quoteWithoutAttribution(text, project) {
-  const pullSuffix = /\s+(?:by @[\w-]+ in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)|\(\[#\d+\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\)\)\.?)[ \t]*$/u.exec(text);
-  if (pullSuffix && (pullSuffix[1] ?? pullSuffix[2]).startsWith(`https://github.com/${project}/pull/`)) {
+function quoteWithoutAttribution(text, project, bullet) {
+  const repoUrl = `https://github.com/${project}`;
+  // GitHub changelogs can use an /issues/ URL for an attributed pull request.
+  // Recognize that spelling only with the matching terminal commit citation.
+  const linked = bullet && /[ \t]+\(\[#([1-9]\d{0,8})\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/[1-9]\d{0,8})\)\)[ \t]+\(\[([a-f0-9]{7,40})\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f0-9]{40})\)\)$/u.exec(text);
+  if (linked) {
+    const [, number, referenceUrl, abbreviation, commitUrl] = linked;
+    if ((referenceUrl === `${repoUrl}/pull/${number}` || referenceUrl === `${repoUrl}/issues/${number}`) &&
+        commitUrl.startsWith(`${repoUrl}/commit/${abbreviation}`)) return text.slice(0, linked.index).trimEnd();
+  }
+  const pullSuffix = /\s+(?:by @[\w-]+ in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)|\(\[#(\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\)\)\.?)[ \t]*$/u.exec(text);
+  const pullUrl = pullSuffix?.[1] ?? pullSuffix?.[3];
+  if (pullUrl?.startsWith(`${repoUrl}/pull/`) && (!pullSuffix[2] || pullUrl === `${repoUrl}/pull/${pullSuffix[2]}`)) {
     return text.slice(0, pullSuffix.index).trimEnd();
   }
   return text.replace(/\s+\(#\d+\)(?:\s+by @[\w-]+)?$/u, '').trimEnd();
@@ -301,7 +311,7 @@ const inlineCodeText = text => text.replace(/(?<![\\`])`([^`\n]+)`(?!`)/gu, '$1'
 
 function safeReleaseQuote(unit, fact) {
   if (unit.unsupported) return null;
-  const quote = quoteWithoutAttribution(unit.text.trimEnd(), fact.project);
+  const quote = quoteWithoutAttribution(unit.text.trimEnd(), fact.project, unit.bullet);
   return prose(quote, 6, 240) && !/\s+by @[\w-]+$/u.test(quote) && !scanSensitiveText(quote).length &&
     fact.reviewedSource.excerpt.includes(quote) ? quote : null;
 }

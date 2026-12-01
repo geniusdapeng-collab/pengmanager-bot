@@ -246,6 +246,43 @@ test('a simple soft-wrapped official condition preserves its original line break
   assert.deepEqual(completed.sections[0].evidence, [quote]);
 });
 
+test('public quotes strip a terminal same-repository change reference and matching canonical commit citation', () => {
+  const repoUrl = 'https://github.com/' + project;
+  const commit = '6a088afb1efe40e371646006407641e80ae3bd8d';
+  const opening = 'Replay Chat Completions handoffs';
+  const full = opening + '  with `null` reasoning content only when the input filter clears it.';
+  for (const [path, label] of [['issues', commit.slice(0, 7)], ['pull', commit]]) {
+    const suffix = `([#6254](${repoUrl}/${path}/6254)) ([${label}](${repoUrl}/commit/${commit}))`;
+    const { completed } = completeQuotes(`- ${full} ${suffix}`, [opening]);
+    assert.deepEqual(completed.sections[0].evidence, [full], path);
+    assert.equal(completeQuotes(`${full} ${suffix}`, [opening]).completed, null, 'citations in prose are retained');
+  }
+});
+
+test('malformed, shared, or substantive links remain ineligible for public quotes', () => {
+  const repoUrl = 'https://github.com/' + project;
+  const otherRepo = 'https://github.com/other/agent-sdk';
+  const commit = '6a088afb1efe40e371646006407641e80ae3bd8d';
+  const point = 'Replay Chat Completions handoffs';
+  const reference = `([#6254](${repoUrl}/issues/6254))`;
+  const revision = `([6a088af](${repoUrl}/commit/${commit}))`;
+  for (const suffix of [
+    reference,
+    `${reference} ${revision} only in the original deployment.`,
+    `${reference.replace('#6254', '#6255')} ${revision}`,
+    `${reference.replace('#6254', 'configuration #6254')} ${revision}`,
+    `${reference.replace(repoUrl, otherRepo)} ${revision}`,
+    `${reference} ${revision.replace(repoUrl, otherRepo)}`,
+    `${reference} ${revision.replace('[6a088af]', '[6a088aa]')}`,
+    `${reference} ${revision.replace(commit, commit.slice(0, 7))}`,
+    `${reference} ${revision.replace(commit, commit + '?plain=1')}`,
+    `([#6255](${repoUrl}/pull/6254))`,
+    `only with [this setting](${repoUrl}/blob/main/README.md) ${reference} ${revision}`,
+  ]) {
+    assert.equal(completeQuotes(`- ${point} ${suffix}`, [point]).completed, null, suffix);
+  }
+});
+
 test('ambiguous, truncated, oversized, linked, or nested official notes cannot become flattened public quotes', () => {
   const same = 'Show the confirmation';
   for (const [body, points, excerpt] of [
