@@ -6,10 +6,14 @@ import { join } from 'node:path';
 import { createBotCore } from '../src/bot/core.mjs';
 import { DAY, fail } from '../src/bot/core-store.mjs';
 import { createDaemon } from '../src/bot/daemon.mjs';
+import { createMeter } from '../src/bot/meter.mjs';
+import { buildNewsBrief, requestNewsCopyReview } from '../src/bot/news-brief.mjs';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
+import { ModelDispatcher } from '../src/model-routing/dispatcher.mjs';
+import { TEXT_PRIMARY_MODEL } from '../src/model-routing/registry.mjs';
 
 const owner = { role:'owner', workspaceId:'test', projectId:'news', actorId:'owner' };
 const system = { ...owner, role:'system', actorId:'scheduler' };
@@ -280,5 +284,52 @@ for (const { title, firstGuide, firstReview, repairedReview, issue, expectedPost
       assert.equal(posts, 0);
       assert.equal(edits.length, 2);
     }
+  });
+}
+
+for (const { outcome, fromCheckpoint } of [
+  { outcome:'settled', fromCheckpoint:false }, { outcome:'settled', fromCheckpoint:true },
+  { outcome:'unknown', fromCheckpoint:false }, { outcome:'unmatched', fromCheckpoint:false },
+]) {
+  test(`a pre-upgrade public copyedit (${outcome}, restored=${fromCheckpoint}) preserves its dispatch boundary`, async t => {
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), 'reader-review-upgrade-'));
+    let now = start;
+    const core = createBotCore({ mode:'real', clock:() => now, journal:createJournal() });
+    t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
+    const { taskId, mandateId } = core.createQuickTask({ objective, requestId:'upgrade-old-copyedit' }, owner);
+    const step = core.claim({ taskId, leaseMs:100 }, worker);
+    const notes = { ...copy, readerGuide };
+    const draft = buildNewsBrief({ now:start, facts:[fact], copy:notes });
+    const facts = [{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }];
+    const checkpoint = core.checkpoint({ id:step.id, epoch:step.epoch, output:{ newsDraft:draft } }, worker);
+    const endpoint = 'https://model.example.test/v1';
+    let calls = 0;
+    const meter = createMeter({ core, dataDir:directory, mode:'real', endpoint,
+      pricing:{ currency:'CNY', reference:'fixture-price', inputPerMillion:1, cacheHitPerMillion:1, outputPerMillion:1 },
+      async fetchImpl() {
+        calls++;
+        if (outcome === 'unknown') throw new Error('fixture original provider outcome was lost');
+        return Response.json({ id:'fixture-provider-copyedit', model:TEXT_PRIMARY_MODEL.officialModelId,
+          choices:[{ finish_reason:'stop', message:{ role:'assistant', content:JSON.stringify(notes) } }],
+          usage:{ prompt_tokens:8, completion_tokens:5, total_tokens:13 } });
+      } });
+    const model = new ModelDispatcher({ apiKey:'fixture-test-key', baseUrl:endpoint, fetchImpl:(...args) => meter.fetch(...args) });
+    const original = () => meter.run(step, worker, () => requestNewsCopyReview(model,
+      { objective, brief:fromCheckpoint ? checkpoint.output.newsDraft : draft, facts, legacyReaderReview:true }));
+    if (outcome === 'settled') await original();
+    if (outcome === 'unknown') await assert.rejects(original(), { code:'MODEL_NETWORK_UNKNOWN' });
+    const initialCosts = outcome === 'unmatched' ? [] : [outcome];
+    assert.deepEqual(core.listCosts(owner, mandateId).map(cost => cost.state), initialCosts);
+
+    if (outcome !== 'unknown') now += 200;
+    const resumed = outcome === 'unknown' ? checkpoint : core.claim({ taskId }, worker);
+    const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, perRequestMetering:true,
+      native:{ mode:'real', resolveClaims:async () => [fact], composeNewsNotes:assert.fail,
+        readNewsCopyReviewSources:() => facts, reviewNewsNotes:input => requestNewsCopyReview(model, input) } });
+    const result = await meter.run(resumed, worker, () => runBotStep(core, operations, resumed, worker));
+    assert.equal(result.output.code, outcome === 'settled' ? 'NEWS_PUBLICATION_TARGET_REQUIRED' : 'ORIGINAL_COST_RECONCILIATION_REQUIRED');
+    assert.equal(result.state, outcome === 'settled' ? 'waiting_input' : 'needs_reconcile');
+    assert.equal(calls, initialCosts.length);
+    assert.deepEqual(core.listCosts(owner, mandateId).map(cost => cost.state), initialCosts);
   });
 }

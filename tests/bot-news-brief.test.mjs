@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { json } from '../src/bot/core-store.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
 import { buildNewsBrief, isNewsBrief, publicNewsEditorialIssues, requestNewsCopyReview, requestNewsNotes, websiteEditionFor } from '../src/bot/news-brief.mjs';
 
@@ -148,6 +149,30 @@ test('writer and independent copy review receive the same public evidence and lo
   assert.deepEqual(draftInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt, excerpt }]);
   assert.deepEqual(reviewInput.sources, [{ claimId: fact.claimId, project, version, publishedAt: fact.publishedAt,
     releaseBody: excerpt, heading: copy.sections[0].heading, body: copy.sections[0].body, points: copy.sections[0].points }]);
+});
+
+test('restored pre-upgrade public writing and copy review preserve the original request message bytes', async () => {
+  const requests = [];
+  const model = { completeTask(request) { requests.push([request.scene, hashText(JSON.stringify(request.messages))]); } };
+  const brief = make([fact], { ...copy, readerGuide });
+  await requestNewsNotes(model, { objective, facts:[fact], legacyReaderReview:true });
+  await requestNewsCopyReview(model, { objective, brief, legacyReaderReview:true,
+    facts:[{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }] });
+  assert.deepEqual(requests, [
+    ['content.section', 'a3ea97a85a9c1e0ce42cab7d1af4d8846901d12aa1b821290b6217efa9c2699b'],
+    ['content.repair.copyedit', '88d8406d3112ca9a7d8abacf77bd89e9e3fee045f880e0c601864a8048fd6f2e'],
+  ]);
+});
+
+test('current copyedit uses the same message bytes before and after the draft checkpoint', async () => {
+  const requests = [];
+  const model = { completeTask(request) { requests.push(JSON.stringify(request.messages)); } };
+  const facts = [{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }];
+  const brief = make([fact], { ...copy, readerGuide });
+  const checkpointed = JSON.parse(json(brief));
+  await requestNewsCopyReview(model, { objective, brief, facts });
+  await requestNewsCopyReview(model, { objective, brief:checkpointed, facts });
+  assert.equal(requests[0], requests[1]);
 });
 
 test('legacy brief remains verifiable, while a new signed article requires useful non-repeating copy and guide steps', () => {
