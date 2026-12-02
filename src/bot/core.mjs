@@ -112,7 +112,8 @@ export function createBotCore({
       requiredOutcomes: parse(row.commitments), dataMode: mode,
     };
     if (row.state === 'waiting_input') {
-      view.canResume = Boolean(get("SELECT id FROM steps WHERE task_id = ? AND state = 'waiting_input' LIMIT 1", row.id));
+      view.canResume = Boolean(get(`SELECT id FROM steps WHERE task_id = ? AND state = 'waiting_input'
+        AND json_extract(output, '$.newsReaderVerdictReplayDeferred') IS NULL LIMIT 1`, row.id));
     }
     if (row.state === 'partial') {
       const mandate = get('SELECT * FROM mandates WHERE id = ?', row.mandate_id);
@@ -331,8 +332,10 @@ export function createBotCore({
         for (const task of all(`SELECT DISTINCT t.* FROM tasks t JOIN steps s ON s.task_id = t.id
           WHERE t.mandate_id = ? AND t.state = 'waiting_input' AND s.state = 'waiting_input' AND s.kind = 'discover'
             AND (t.deadline_at IS NULL OR t.deadline_at > ?) AND json_extract(s.output,'$.newsBrief.digest') IS NOT NULL
+            AND json_extract(s.output,'$.newsReaderVerdictReplayDeferred') IS NULL
             AND json_extract(s.output,'$.code') IN ('NEWS_PUBLICATION_TARGET_REQUIRED','NEWS_PUBLICATION_READBACK_REQUIRED','NEWS_SITE_GRANT_REQUIRED','NEWS_SITE_SCOPE_CHANGED')`,id,at)) {
-          run("UPDATE steps SET state = 'queued',due_at = ? WHERE task_id = ? AND kind = 'discover' AND state = 'waiting_input'",at,task.id);
+          run(`UPDATE steps SET state = 'queued', due_at = ? WHERE task_id = ? AND kind = 'discover' AND state = 'waiting_input'
+            AND json_extract(output, '$.newsReaderVerdictReplayDeferred') IS NULL`, at, task.id);
           projectTask(task,ctx);
         }
       }
@@ -750,7 +753,7 @@ export function createBotCore({
     return pending;
   }
 
-  function recoverLeases(ctx, at) {
+  function recoverLeases(ctx, at, restoredNewsOrders) {
     const expiredTasks = all(`SELECT t.* FROM tasks t WHERE t.scope = ? AND t.deadline_at IS NOT NULL AND t.deadline_at <= ?
       AND (t.state IN ('queued','running','waiting_input','needs_reconcile','paused') OR t.state = 'partial' AND EXISTS (
         SELECT 1 FROM channel_plans p WHERE p.task_id = t.id AND json_extract(p.data, '$.reviewState') = 'passed'
@@ -763,7 +766,8 @@ export function createBotCore({
     const expired = all("SELECT * FROM steps WHERE scope = ? AND state = 'leased' AND lease_until <= ?", ctx.scope, at);
     for (const step of expired) {
       const task = taskRow(step.task_id, ctx);
-      const siteOrder = step.kind === 'discover' && readNewsOrder?.(task.mandate_id,task.id);
+      const siteOrder = step.kind === 'discover' && !parse(step.output ?? '{}').newsReaderVerdictReplayDeferred &&
+        (restoredNewsOrders?.has(step.id) ? restoredNewsOrders.get(step.id) : readNewsOrder?.(task.mandate_id, task.id));
       const replayable = siteOrder ? all("SELECT id FROM costs WHERE step_id = ? AND state = 'dispatched' AND json_extract(data,'$.provider') = 'signed_editorial_submission' AND json_extract(data,'$.nativeOrderRef') = ?",step.id,siteOrder.hash).map(row=>row.id) : [];
       const uncertain = markUncertain(step, task, ctx, at, 'lease_expired',replayable);
       run('UPDATE steps SET state = ?, due_at = ?, holder = NULL, lease_until = NULL WHERE id = ?',
@@ -815,6 +819,7 @@ export function createBotCore({
       const kindsSql = usable.map(() => '?').join(', ');
       const candidates = `SELECT s.* FROM steps s JOIN tasks t ON t.id = s.task_id JOIN mandates m ON t.mandate_id = m.id
         WHERE s.scope = ? AND s.kind IN (${kindsSql}) AND s.state = 'queued' AND s.due_at <= ?
+        AND json_extract(s.output, '$.newsReaderVerdictReplayDeferred') IS NULL
         AND (? IS NULL OR t.id = ?)
         AND (? = 0 OR EXISTS (
           SELECT 1 FROM json_each(t.commitments) goal
@@ -922,7 +927,7 @@ export function createBotCore({
     return { mandate: mandateView(mandate), task: taskView(task) };
   }
 
-  function currentUnsignedNewsIssue(task, mandate, at, requireBeijingDay = false) {
+  function currentUnsignedNewsIssue(task, mandate, at, requireBeijingDay = false, siteAlreadyUnsigned = false) {
     const occurrence = /^schedule:(\d+)$/u.exec(task.trigger_key);
     if (mode !== 'real' || typeof readNewsOrder !== 'function' || !occurrence ||
         !effects.contentCostAuthorized({ kind:'discover' }, task, mandate)) return false;
@@ -933,7 +938,7 @@ export function createBotCore({
       return day.format(time) === day.format(at);
     };
     return sameDate(timeZone) && (!requireBeijingDay || timeZone === 'Asia/Shanghai' || sameDate('Asia/Shanghai')) &&
-      !readNewsOrder(mandate.id, task.id) && !readNewsPublication?.(mandate.id, task.id) &&
+      (siteAlreadyUnsigned || !readNewsOrder(mandate.id, task.id) && !readNewsPublication?.(mandate.id, task.id)) &&
       !get("SELECT id FROM tasks WHERE scope = ? AND mandate_id = ? AND trigger_key LIKE 'schedule:%' AND CAST(substr(trigger_key, 10) AS INTEGER) > ? LIMIT 1",
         task.scope, mandate.id, time);
   }
@@ -963,10 +968,10 @@ export function createBotCore({
     return { stepId:step.id, inputDigest:edition.digest, originalDigest:original.digest, mandateRevision:mandate.version };
   }
 
-  function newsReaderVerdictSource(task, mandate, at) {
+  function newsReaderVerdictSource(task, mandate, at, siteAlreadyUnsigned = false) {
     if (typeof readProviderReceipt !== 'function' || mandate.state !== 'active' ||
         (mandate.expires_at !== null && mandate.expires_at <= at) || (task.deadline_at !== null && task.deadline_at <= at) ||
-        !['partial', 'waiting_input'].includes(task.state) || !currentUnsignedNewsIssue(task, mandate, at, true)) return undefined;
+        !['partial', 'waiting_input'].includes(task.state) || !currentUnsignedNewsIssue(task, mandate, at, true, siteAlreadyUnsigned)) return undefined;
     const step = get("SELECT * FROM steps WHERE task_id = ? AND kind = 'discover' AND step_key = 'initial'", task.id);
     if (!step || !isPublicNewsDiscovery(step, task, mandate)) return undefined;
     const output = parse(step.output ?? '{}');
@@ -980,6 +985,7 @@ export function createBotCore({
     if (output.newsWriterQuoteVersion !== 1 || ![undefined, 1].includes(output.newsReaderEvidenceVersion) ||
         output.newsQuoteContext !== 'complete' || output.newsWriterQuoteScope !== scope ||
         !/^[a-f0-9]{64}$/u.test(output.newsWriterQuoteRequest?.sourceIdentity ?? '') || output.newsReaderVerdictRecovery !== undefined ||
+        output.newsReaderVerdictReplayDeferred !== undefined ||
         output.newsPublication !== undefined || output.publicationEdition !== undefined ||
         !isPublicNewsBrief(original) || !isPublicNewsBrief(edition) || (edition !== original && edition.originalDigest !== original.digest) ||
         v1?.stepId !== step.id || v1.originalDigest !== original.digest || v1.mandateRevision !== mandate.version ||
@@ -1258,6 +1264,12 @@ export function createBotCore({
       } else if (input.action === 'resume') {
         assertOperational();
         assertActive(mandate);
+        const deferred = get(`SELECT output FROM steps WHERE task_id = ?
+          AND json_extract(output, '$.newsReaderVerdictReplayDeferred') IS NOT NULL LIMIT 1`, task.id);
+        if (deferred && !get(`SELECT id FROM steps WHERE task_id = ? AND state IN ('paused', 'waiting_input')
+          AND json_extract(output, '$.newsReaderVerdictReplayDeferred') IS NULL LIMIT 1`, task.id)) {
+          fail(409, 'NEWS_READER_VERDICT_REPLAY_DEFERRED', parse(deferred.output).newsReaderVerdictReplayDeferred.message);
+        }
         if (!['paused', 'waiting_input'].includes(task.state)) fail(409, 'INVALID_TASK_TRANSITION', 'Only paused work or a step awaiting material may resume.');
         if (task.deadline_at !== null && task.deadline_at <= at) fail(409, 'DEADLINE_EXPIRED', 'Task is already past its deadline.');
         if (task.state === 'waiting_input' && !taskView(task).canResume) {
@@ -1296,18 +1308,11 @@ export function createBotCore({
       const step = newsReaderVerdictRecovery && get("SELECT * FROM steps WHERE id = ? AND task_id = ? AND kind = 'discover' AND state IN ('failed','waiting_input')",
         newsReaderVerdictRecovery.stepId, task.id);
       const output = parse(step?.output ?? '{}');
-      // The control may be recovered from the journal without the underlying
-      // editorial checkpoint. Missing or superseded originals never requeue.
       const current = step && newsReaderVerdictSource(task, mandateRow(task.mandate_id, ctx), now());
       if (!current || hash(current) !== hash(newsReaderVerdictRecovery)) {
-        if (restoring) return;
         fail(409, 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE', 'The original issue changed before its settled review could be recovered.');
       }
-      run("UPDATE steps SET state = 'queued', due_at = ?, holder = NULL, lease_until = NULL, output = ? WHERE id = ?",
-        at, json({ ...output, newsReaderVerdictRecovery }), step.id);
-      setTaskState(task, 'queued');
-      pushEvent(ctx, 'task.resumed', { action }, task);
-      projectTask(taskRow(task.id, ctx), ctx);
+      queueNewsReaderVerdictRecovery(task, step, output, newsReaderVerdictRecovery, ctx, at);
       return;
     }
     if (action !== 'resume') {
@@ -1323,10 +1328,110 @@ export function createBotCore({
         run('UPDATE steps SET output = ? WHERE id = ?', json({ ...output, newsPrerequisiteRecovery }), step.id);
       }
     }
-    run("UPDATE steps SET state = 'queued', due_at = ? WHERE task_id = ? AND state IN ('paused', 'waiting_input')", at, task.id);
+    run(`UPDATE steps SET state = 'queued', due_at = ? WHERE task_id = ? AND state IN ('paused', 'waiting_input')
+      AND json_extract(output, '$.newsReaderVerdictReplayDeferred') IS NULL`, at, task.id);
     setTaskState(task, 'queued');
     pushEvent(ctx, 'task.resumed', {}, task);
     projectTask(taskRow(task.id, ctx), ctx);
+  }
+
+  function queueNewsReaderVerdictRecovery(task, step, output, newsReaderVerdictRecovery, ctx, at) {
+    run("UPDATE steps SET state = 'queued', due_at = ?, holder = NULL, lease_until = NULL, output = ? WHERE id = ?",
+      at, json({ ...output, newsReaderVerdictRecovery }), step.id);
+    setTaskState(task, 'queued');
+    pushEvent(ctx, 'task.resumed', { action:READER_VERDICT_RECOVERY_ACTION }, task);
+    projectTask(taskRow(task.id, ctx), ctx);
+  }
+
+  function restoreNewsReaderVerdictControl(entry, ctx, restoredNewsOrders) {
+    const { taskId, authorizedBy, controlVersion, requestHash, newsReaderVerdictRecovery:marker } = entry.data;
+    if (!/^task-[a-f0-9]{42}$/u.test(taskId ?? '') || !marker ||
+        Object.keys(marker).sort().join(',') !== 'inputDigest,mandateRevision,originalDigest,stepId' ||
+        marker.stepId !== `step-${hash([taskId, 'initial']).slice(0, 42)}` ||
+        ![marker.inputDigest, marker.originalDigest, requestHash].every(value => /^[a-f0-9]{64}$/u.test(value ?? '')) ||
+        !Number.isSafeInteger(marker.mandateRevision) || marker.mandateRevision < 1 ||
+        !Number.isSafeInteger(controlVersion) || controlVersion < 2) return;
+    const task = get('SELECT * FROM tasks WHERE scope = ? AND id = ?', ctx.scope, taskId);
+    if (!task || task.created_at > entry.at ||
+        !/^schedule:\d+$/u.test(task.trigger_key) || !['queued','running','waiting_input','needs_reconcile','partial'].includes(task.state) ||
+        marker.mandateRevision < task.mandate_version || !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
+        !parse(task.commitments).some(goal => goal.outcome === 'public' && (!goal.channelId || goal.channelId === 'official-site'))) return;
+    const at = now();
+    const mandate = mandateRow(task.mandate_id, ctx);
+    if (mandate.owner_id !== authorizedBy || mandate.version < marker.mandateRevision || mandate.state !== 'active' ||
+        mandate.expires_at !== null && mandate.expires_at <= at || task.deadline_at !== null && task.deadline_at <= at) return;
+    const step = get(`SELECT * FROM steps WHERE scope = ? AND id = ? AND task_id = ? AND step_key = 'initial' AND kind = 'discover'
+      AND state IN ('queued','leased','waiting_input','needs_reconcile','failed')`, ctx.scope, marker.stepId, task.id);
+    if (!step) return;
+    const output = parse(step.output ?? '{}');
+    if (output.newsReaderVerdictReplayDeferred !== undefined) return;
+    const applied = output.newsReaderVerdictRecovery;
+    if (applied && Object.keys(marker).some(key => applied[key] !== marker[key])) return;
+    // A journal-only snapshot has no request key from the lost checkpoint.
+    // The authenticated control still needs a settled dispatch on this exact
+    // step under its original grant, preceding the control's journal time.
+    const paid = get(`SELECT id FROM costs WHERE scope = ? AND mandate_id = ? AND task_id = ? AND step_id = ? AND state = 'settled'
+      AND json_extract(data,'$.grantRevision') = ? AND json_extract(data,'$.dispatchedAt') <= ? AND json_extract(data,'$.settledAt') <= ?
+      AND json_extract(data,'$.provider') NOT IN ('native_signed_order','signed_editorial_submission') LIMIT 1`,
+    ctx.scope, mandate.id, task.id, step.id, marker.mandateRevision, entry.at, entry.at);
+    if (!paid) return;
+
+    const original = output.newsBrief;
+    const edition = output.reviewedNewsEdition ?? original;
+    const haveCheckpoint = isPublicNewsBrief(original) && isPublicNewsBrief(edition) &&
+      original.digest === marker.originalDigest && edition.digest === marker.inputDigest;
+    let reason = 'NEWS_READER_VERDICT_CHECKPOINT_UNAVAILABLE';
+    const signedCosts = all(`SELECT json_extract(data, '$.nativeOrderRef') AS order_hash FROM costs WHERE scope = ? AND task_id = ? AND step_id = ?
+      AND json_extract(data, '$.provider') = 'signed_editorial_submission'
+      AND json_extract(data, '$.dispatchedAt') IS NOT NULL`, ctx.scope, task.id, step.id);
+    let signed = Boolean(output.newsPublication || output.publicationEdition || output.siteOrderHash || signedCosts.length);
+    let siteUnreadable = false;
+    try {
+      const order = readNewsOrder?.(mandate.id, task.id);
+      const publication = readNewsPublication?.(mandate.id, task.id);
+      signed ||= Boolean(order || publication);
+      const missingOrder = signed && !order && ['queued', 'leased'].includes(step.state);
+      const mismatchedOrder = order && ((output.siteOrderHash && output.siteOrderHash !== order.hash) ||
+        (output.publicationEdition && output.publicationEdition.digest !== order.digest) ||
+        signedCosts.some(cost => cost.order_hash !== order.hash));
+      if (missingOrder || mismatchedOrder) {
+        siteUnreadable = true;
+      } else if (step.state === 'leased') {
+        // Lease fencing can use this readback without reopening the outbox.
+        restoredNewsOrders.set(step.id, order ?? null);
+      }
+    } catch {
+      siteUnreadable = true;
+    }
+    if (siteUnreadable) reason = 'NEWS_READER_VERDICT_SITE_READBACK_UNAVAILABLE';
+    else if (signed && isPublicNewsBrief(original)) return;
+    else if (haveCheckpoint && !signed) {
+      // The replay watermark records receipt of the intent. Older versions
+      // could record it without restoring a usable checkpoint.
+      if (applied || task.version >= controlVersion) return;
+      reason = 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE';
+      try {
+        const current = newsReaderVerdictSource(task, mandate, at, true);
+        if (current && hash(current) === hash(marker)) {
+          queueNewsReaderVerdictRecovery(task, step, output, marker, ctx, at);
+          return;
+        }
+      } catch (error) {
+        if (error.code !== 'NEWS_READER_VERDICT_RECEIPT_UNAVAILABLE') throw error;
+        reason = error.code;
+      }
+    }
+    const message = '本期恢复已暂缓。核对原稿、模型回执和官网签单后才能重新领取，已结算费用保留。';
+    const payload = json({ ...output, newsReaderVerdictReplayDeferred:{ ...marker, reason, message } });
+    if (signed || siteUnreadable) {
+      // Preserve the order's local state when it exists or cannot be read. A
+      // discovery lease without its checkpoint could start from drafting.
+      run('UPDATE steps SET output = ? WHERE id = ?', payload, step.id);
+    } else {
+      run("UPDATE steps SET state = 'needs_reconcile', holder = NULL, lease_until = NULL, output = ? WHERE id = ?", payload, step.id);
+      projectTask(task, ctx);
+    }
+    pushEvent(ctx, 'recovery.news_reader_verdict_deferred', { stepId:step.id, reason }, task);
   }
 
   function raiseException(input, auth) {
@@ -1639,17 +1744,19 @@ export function createBotCore({
       entries.sort((left, right) => (byKind[left.kind] ?? 100) - (byKind[right.kind] ?? 100) || left.at - right.at ||
         (left.data.controlVersion ?? 0) - (right.data.controlVersion ?? 0));
       let exported = 0;
+      const restoredNewsOrders = new Map();
       for (const entry of entries) {
         const prior = get('SELECT digest FROM recovered_journal WHERE scope = ? AND key = ?', ctx.scope, entry.key);
-        if (prior) {
-          if (prior.digest !== entry.digest) fail(503, 'JOURNAL_INTEGRITY_ERROR', 'A previously applied remote record changed.');
-          continue;
-        }
-        if (entry.kind === 'mandate') insertMandate(entry.data.row);
+        if (prior && prior.digest !== entry.digest) fail(503, 'JOURNAL_INTEGRITY_ERROR', 'A previously applied remote record changed.');
+        if (entry.kind === 'task_control' && entry.data.action === READER_VERDICT_RECOVERY_ACTION) {
+          restoreNewsReaderVerdictControl(entry, ctx, restoredNewsOrders);
+        } else if (prior) continue;
+        else if (entry.kind === 'mandate') insertMandate(entry.data.row);
         else if (entry.kind === 'task') insertTask(entry.data.row, entry.data.step);
         else if (entry.kind === 'task_control') applyTaskControl(taskRow(entry.data.taskId, ctx), entry.data.action, ctx, entry.at,
-          entry.data.continuation, entry.data.newsPrerequisiteRecovery, entry.data.newsReaderVerdictRecovery);
+          entry.data.continuation, entry.data.newsPrerequisiteRecovery);
         else effects.restoreEffectEntry(ctx, entry);
+        if (prior) continue;
         rememberReplayEntry(entry);
         exported += 1;
       }
@@ -1660,7 +1767,7 @@ export function createBotCore({
       }
       // Remote input is only reconciled after fencing. Any interrupted local leases lose the old owner at once.
       run("UPDATE steps SET lease_until = ? WHERE scope = ? AND state = 'leased'", at, ctx.scope);
-      recoverLeases(ctx, at);
+      recoverLeases(ctx, at, restoredNewsOrders);
       const unsettledEffects = get("SELECT count(*) AS n FROM effects WHERE scope = ? AND state IN ('unknown','accepted','in_flight')", ctx.scope).n;
       const unsettledCosts = get("SELECT count(*) AS n FROM costs WHERE scope = ? AND state IN ('unknown','dispatched')", ctx.scope).n;
       pushEvent(ctx, 'recovery.replayed', { exported, unsettledEffects, unsettledCosts }, null, null, at);

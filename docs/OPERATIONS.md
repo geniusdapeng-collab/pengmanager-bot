@@ -218,6 +218,7 @@ JSON Feed 的同源条目可参与事实审核。需要接受单独的官方文�
 - 日常停发在工作台撤销委托。先行撤权拒绝新放行，已进入在途的动作继续按原键核对。费用账本保留预留、未知和已核计量结果。网络中断后先查原对象或供应商回执。
 - 一致备份要包含 `runtime-data-mode.json`、`bot.sqlite`、原生 JSON、GEO SQLite、签章目录、实际媒体、工作档案、费用凭据、浏览器授权与分配。保留故障域之外的独立意图日志。恢复到隔离副本，核定旧主机、生产工位及连接器确已停止。
 - 进入恢复模式时执行 `node scripts/bot-admin.mjs recover --writer-fenced`。重放独立日志、租约、授权水位后在本机保留持久只读闸，直到所有已知在途效果及费用都对账。已验旧写者确实隔离，才能提交该标记。
+- 独立日志已有 `recover-news-reader-verdict` 时，用支持此任务控制的版本重放。旧版会把未识别的控制动作按取消处理。无法核定原稿检查点和供应商回执，或无法读取本站投稿记录时，恢复过程为该步骤保留隔离标记和原因。其余日志可以继续重放。单稿隔离时，在独立副本使用包含原 SQLite 检查点、签发目录和供应商回执的完整备份核对原任务及账本，再决定恢复方式。〔A〕 [任务日志重放](../src/bot/core.mjs)
 - 已有原对象或明确未执行证据时，用 `reconcile-effect --writer-fenced --input FILE` 按同一 `operationKey` 登记。未核查的可见性继续待回读。用 `apply-cost --writer-fenced --input FILE` 调整同一费用记录。`{ "costId": "原费用ID", "fromSavedProviderReceipt": true }` 会比对收件箱中的供应商响应及哈希，采用该条原始用量证据。人工汇入原账单时提交 `providerRef`、`evidenceRef`、`actualMinor` 和相应状态。
 - 原生文本模型返回 HTTP 402 时，按原费用 ID 等待对账。费用明细的 `modelRefusal` 记有 HTTP 状态和发生时间；供应商返回合规格式的请求跟踪号时，还会保留该编号供查账。若供应商逐笔证明该请求未执行，用上面的 `apply-cost` 提交 `status=not_dispatched`、`authoritative=true` 和指向该证明的 `evidenceRef`。核对原步骤已转为等待输入并完成恢复后，在原任务点继续。服务按原请求重新校验委托、费用和配额，新预占的 `previousCostId` 指向已核销的明细。已发出的尝试计入配置的调用次数上限。原笔有成功响应、实扣账单或用量仍未知时，保持原有的去重和对账流程。
 - 执行 `node scripts/bot-admin.mjs complete-recovery --writer-fenced` 后读回 `readOnly=false`。去掉临时 `BOT_RECOVERY` 再启动。核对原任务 ID、原站公开回执、预算、新租约及后续复测。确需撤回已公开内容时，走原站针对该对象的撤回授权。
