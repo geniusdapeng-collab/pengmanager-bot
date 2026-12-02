@@ -389,18 +389,18 @@ function injectedJournal() {
   };
 }
 
-function readerVerdictIssue(t, scenario, dbPath) {
+function readerVerdictIssue(t, scenario, dbPath, reviewLimitMinor = 0) {
   const origin = 'https://review.example.test';
   const fingerprint = 'a'.repeat(64);
   const receipts = new Map();
   const journal = injectedJournal();
-  let signed = false;
+  let order = null;
   const options = { dbPath, mode:'real', journal, publicNewsSite:{ origin, fingerprint:() => fingerprint },
-    readProviderReceipt:id => receipts.get(id), readNewsOrder:() => signed ? { digest:hashes.package } : null };
+    readProviderReceipt:id => receipts.get(id), readNewsOrder:() => order };
   const { core, time } = instance(t, options);
   const objective = '给负责交接的值班人员，每天写一篇 AI BOT 最新资讯，配图后发布到网站。';
   const { mandateId, taskId:initialTaskId } = core.createQuickTask({ objective, requestId:'reader-verdict-core', timeZone:'Asia/Shanghai' }, owner);
-  const grant = { origin, fingerprint, reviewLimitMinor:0 };
+  const grant = { origin, fingerprint, reviewLimitMinor };
   const bind = revision => core.configureNewsSite(mandateId, { origin, expectedRevision:revision, idempotencyKey:`reader-target-${revision}` }, grant, owner);
   const mandate = bind(1);
   const now = NOW + 20 * 3600000;
@@ -461,7 +461,7 @@ function readerVerdictIssue(t, scenario, dbPath) {
   else output.code = 'MODEL_CONTENT_EMPTY';
   core.report({ id:step.id, epoch:retry.epoch, status:malformed ? 'waiting_input' : 'failed', output }, worker);
   if (scenario === 'scope changed') bind(2);
-  if (scenario === 'signed first') signed = true;
+  if (scenario === 'signed first') order = { digest:hashes.package };
   if (['subsequent day', 'superseded occurrence'].includes(scenario)) {
     const later = NOW + 41 * 3600000;
     time(later);
@@ -475,7 +475,8 @@ function readerVerdictIssue(t, scenario, dbPath) {
     core.settleCost({ costId:cost.id, status:'unknown' }, worker);
     core.report({ id:other.id, epoch:other.epoch, status:'failed' }, worker);
   }
-  return { core, journal, options, now, markSigned:() => { signed = true; }, mandateId, initialTaskId, held:core.getTask(held.id, owner),
+  return { core, journal, options, now, markSigned:(signedOrder = { digest:hashes.package }) => { order = signedOrder; },
+    mandateId, initialTaskId, held:core.getTask(held.id, owner),
     inputDigest:malformed ? revised.digest : before.digest, originalDigest:original.digest };
 }
 
@@ -637,6 +638,110 @@ for (const scenario of ['intact checkpoint', 'unreadable receipt', 'malformed re
       assert.equal(restored.claim({ taskId:held.id }, worker), null);
     }
     assert.equal(restored.claim({ taskId:other.taskId }, worker).taskId, other.taskId);
+  });
+}
+
+test('reader verdict journal recovery revisits an older replay watermark without a checkpoint', t => {
+  const folder = mkdtempSync(join(tmpdir(), 'pengmanager-verdict-old-replay-'));
+  t.after(() => rmSync(folder, { recursive:true, force:true }));
+  const dbPath = join(folder, 'empty-restore.sqlite');
+  const { core, journal, options, now, held, initialTaskId, mandateId } = readerVerdictIssue(t, 'blank final content');
+  const action = 'recover-news-reader-verdict';
+  journal.loseAck('task_control');
+  rejects(() => core.controlTask(held.id, { action, expectedRevision:held.revision, idempotencyKey:'old-replayed-control' }, owner),
+    'JOURNAL_UNAVAILABLE');
+  const oldJournal = { ...journal, list:input => journal.list(input).filter(entry => entry.data.action !== action) };
+  const oldDatabase = createBotCore({ ...options, dbPath, journal:oldJournal, recoveryMode:true, clock:() => now });
+  try {
+    oldDatabase.completeRecovery({ writerFenced:true }, system);
+    assert.equal(oldDatabase.getTask(held.id, owner).steps[0].state, 'queued');
+    assert.equal(oldDatabase.getTask(held.id, owner).steps[0].output?.newsBrief, undefined);
+  } finally { oldDatabase.close(); }
+  // Earlier code recorded an equal digest even when the control took no action.
+  const entry = journal.list({ scope:JSON.stringify([owner.workspaceId, owner.projectId]) }).find(item => item.data.action === action);
+  const snapshot = new DatabaseSync(dbPath);
+  try { snapshot.prepare('INSERT INTO recovered_journal(scope, key, digest) VALUES (?, ?, ?)').run(entry.scope, entry.key, entry.digest); }
+  finally { snapshot.close(); }
+
+  const restored = createBotCore({ ...options, dbPath, recoveryMode:true, clock:() => now });
+  t.after(() => restored.close());
+  for (let count = 0; count < 2; count += 1) {
+    assert.equal(restored.restoreJournal({ writerFenced:true }, system).replayed, 0);
+  }
+  assert.equal(restored.completeRecovery({ writerFenced:true }, system).readOnly, false);
+  const step = restored.getTask(held.id, owner).steps[0];
+  assert.equal(step.state, 'needs_reconcile');
+  assert.equal(step.output.newsReaderVerdictReplayDeferred.reason, 'NEWS_READER_VERDICT_CHECKPOINT_UNAVAILABLE');
+  assert.equal(restored.claim({ taskId:held.id }, worker), null);
+  assert.equal(restored.claim({ taskId:initialTaskId }, worker).taskId, initialTaskId);
+  assert.equal(restored.listEvents(held.id, {}, owner).filter(event => event.type === 'recovery.news_reader_verdict_deferred').length, 1);
+  assert.deepEqual(restored.listCosts(owner, mandateId), core.listCosts(owner, mandateId));
+});
+
+for (const scenario of ['unreadable order without acknowledgment', 'readable order with no original draft', 'unreadable applied order',
+  'missing applied order', 'readable applied order']) {
+  test(`reader verdict journal recovery fences a signed stale lease with ${scenario}`, t => {
+    const folder = mkdtempSync(join(tmpdir(), 'pengmanager-verdict-signed-lease-'));
+    t.after(() => rmSync(folder, { recursive:true, force:true }));
+    const dbPath = join(folder, 'signed-restore.sqlite');
+    const { core:primary, journal, options, now, held, mandateId, initialTaskId, markSigned } = readerVerdictIssue(t, 'blank final content', dbPath, 5);
+    const recoveryInput = { action:'recover-news-reader-verdict', expectedRevision:held.revision, idempotencyKey:'signed-recovered-control' };
+    const lostAcknowledgment = scenario.endsWith('without acknowledgment');
+    const missingDraft = scenario === 'readable order with no original draft';
+    const edition = held.steps[0].output.reviewedNewsEdition;
+    const order = { hash:hashes.package, digest:edition.digest, briefHash:hash(edition), origin:options.publicNewsSite.origin, limitMinor:5 };
+    let lease, siteCost;
+    if (lostAcknowledgment || missingDraft) {
+      journal.loseAck('task_control');
+      rejects(() => primary.controlTask(held.id, recoveryInput, owner), 'JOURNAL_UNAVAILABLE');
+      lease = held.steps[0];
+      const snapshot = new DatabaseSync(dbPath);
+      try {
+        const output = { ...lease.output, publicationEdition:edition, siteOrderHash:order.hash };
+        if (missingDraft) delete output.newsBrief;
+        snapshot.prepare("UPDATE tasks SET state = 'running' WHERE id = ?").run(held.id);
+        snapshot.prepare("UPDATE steps SET state = 'leased', holder = ?, lease_until = ?, output = ? WHERE id = ?")
+          .run(worker.actorId, now + 100, JSON.stringify(output), lease.id);
+      } finally { snapshot.close(); }
+    } else {
+      primary.controlTask(held.id, recoveryInput, owner);
+      lease = primary.claim({ taskId:held.id }, worker);
+      markSigned(order);
+      primary.checkpoint({ id:lease.id, epoch:lease.epoch, output:{ ...lease.output, publicationEdition:edition, siteOrderHash:order.hash } }, worker);
+      siteCost = primary.reserveCost({ id:lease.id, epoch:lease.epoch, requestKey:order.hash, requestHash:order.hash,
+        provider:'signed_editorial_submission', currency:'CNY', reservedMinor:order.limitMinor }, worker);
+      assert.equal(primary.markCostDispatched({ id:lease.id, epoch:lease.epoch, costId:siteCost.id }, worker).execute, true);
+    }
+    const otherCore = createBotCore({ mode:'real', journal, clock:() => now });
+    t.after(() => otherCore.close());
+    const other = otherCore.createQuickTask({ objective:'写一份仅供内部的稿件', requestId:'unrelated-signed-replay', timeZone:'Asia/Shanghai' }, owner);
+    const readNewsOrder = (expectedMandate, expectedTask) => {
+      assert.deepEqual([expectedMandate, expectedTask], [mandateId, held.id]);
+      if (scenario.startsWith('unreadable')) throw new SyntaxError('malformed prior signed order');
+      return scenario === 'missing applied order' ? null : order;
+    };
+    const safeOrder = scenario === 'readable applied order';
+    const restored = createBotCore({ ...options, dbPath, recoveryMode:true, clock:() => now, readNewsOrder });
+    t.after(() => restored.close());
+    assert.equal(restored.restoreJournal({ writerFenced:true }, system).unsettledCosts, siteCost ? 1 : 0);
+    assert.equal(restored.getTask(other.taskId, owner).id, other.taskId);
+    const view = restored.getTask(held.id, owner).steps[0];
+    assert.deepEqual(view.output.publicationEdition, edition);
+    const reason = missingDraft ? 'NEWS_READER_VERDICT_CHECKPOINT_UNAVAILABLE' : 'NEWS_READER_VERDICT_SITE_READBACK_UNAVAILABLE';
+    assert.equal(view.output.newsReaderVerdictReplayDeferred?.reason, safeOrder ? undefined : reason);
+    assert.equal(view.state, siteCost && !safeOrder ? 'needs_reconcile' : 'queued');
+    rejects(() => restored.heartbeat(lease, worker), 'STALE_LEASE');
+    if (siteCost) {
+      assert.equal(restored.listCosts(owner, mandateId).find(cost => cost.id === siteCost.id).state, safeOrder ? 'dispatched' : 'unknown');
+      rejects(() => restored.completeRecovery({ writerFenced:true }, system), 'RECOVERY_RECONCILIATION_REQUIRED');
+      restored.settleCost({ costId:siteCost.id, status:'settled', actualMinor:2, providerRef:order.hash, evidenceRef:'original-site-receipt' }, system);
+    }
+    assert.equal(restored.completeRecovery({ writerFenced:true }, system).readOnly, false);
+    assert.equal(restored.claim({ taskId:other.taskId }, worker).taskId, other.taskId);
+    assert.deepEqual(restored.getTask(initialTaskId, owner).steps, primary.getTask(initialTaskId, owner).steps);
+    const next = restored.claim({ taskId:held.id }, worker);
+    assert.equal(next?.id, safeOrder ? lease.id : undefined);
+    if (next) assert.equal(restored.markCostDispatched({ id:next.id, epoch:next.epoch, costId:siteCost.id }, worker).execute, false);
   });
 }
 

@@ -753,7 +753,7 @@ export function createBotCore({
     return pending;
   }
 
-  function recoverLeases(ctx, at) {
+  function recoverLeases(ctx, at, restoredNewsOrders) {
     const expiredTasks = all(`SELECT t.* FROM tasks t WHERE t.scope = ? AND t.deadline_at IS NOT NULL AND t.deadline_at <= ?
       AND (t.state IN ('queued','running','waiting_input','needs_reconcile','paused') OR t.state = 'partial' AND EXISTS (
         SELECT 1 FROM channel_plans p WHERE p.task_id = t.id AND json_extract(p.data, '$.reviewState') = 'passed'
@@ -767,7 +767,7 @@ export function createBotCore({
     for (const step of expired) {
       const task = taskRow(step.task_id, ctx);
       const siteOrder = step.kind === 'discover' && !parse(step.output ?? '{}').newsReaderVerdictReplayDeferred &&
-        readNewsOrder?.(task.mandate_id, task.id);
+        (restoredNewsOrders?.has(step.id) ? restoredNewsOrders.get(step.id) : readNewsOrder?.(task.mandate_id, task.id));
       const replayable = siteOrder ? all("SELECT id FROM costs WHERE step_id = ? AND state = 'dispatched' AND json_extract(data,'$.provider') = 'signed_editorial_submission' AND json_extract(data,'$.nativeOrderRef') = ?",step.id,siteOrder.hash).map(row=>row.id) : [];
       const uncertain = markUncertain(step, task, ctx, at, 'lease_expired',replayable);
       run('UPDATE steps SET state = ?, due_at = ?, holder = NULL, lease_until = NULL WHERE id = ?',
@@ -1343,7 +1343,7 @@ export function createBotCore({
     projectTask(taskRow(task.id, ctx), ctx);
   }
 
-  function restoreNewsReaderVerdictControl(entry, ctx) {
+  function restoreNewsReaderVerdictControl(entry, ctx, restoredNewsOrders) {
     const { taskId, authorizedBy, controlVersion, requestHash, newsReaderVerdictRecovery:marker } = entry.data;
     if (!/^task-[a-f0-9]{42}$/u.test(taskId ?? '') || !marker ||
         Object.keys(marker).sort().join(',') !== 'inputDigest,mandateRevision,originalDigest,stepId' ||
@@ -1352,7 +1352,7 @@ export function createBotCore({
         !Number.isSafeInteger(marker.mandateRevision) || marker.mandateRevision < 1 ||
         !Number.isSafeInteger(controlVersion) || controlVersion < 2) return;
     const task = get('SELECT * FROM tasks WHERE scope = ? AND id = ?', ctx.scope, taskId);
-    if (!task || task.version >= controlVersion || task.created_at > entry.at ||
+    if (!task || task.created_at > entry.at ||
         !/^schedule:\d+$/u.test(task.trigger_key) || !['queued','running','waiting_input','needs_reconcile','partial'].includes(task.state) ||
         marker.mandateRevision < task.mandate_version || !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
         !parse(task.commitments).some(goal => goal.outcome === 'public' && (!goal.channelId || goal.channelId === 'official-site'))) return;
@@ -1364,7 +1364,9 @@ export function createBotCore({
       AND state IN ('queued','leased','waiting_input','needs_reconcile','failed')`, ctx.scope, marker.stepId, task.id);
     if (!step) return;
     const output = parse(step.output ?? '{}');
-    if (output.newsReaderVerdictRecovery !== undefined || output.newsReaderVerdictReplayDeferred !== undefined) return;
+    if (output.newsReaderVerdictReplayDeferred !== undefined) return;
+    const applied = output.newsReaderVerdictRecovery;
+    if (applied && Object.keys(marker).some(key => applied[key] !== marker[key])) return;
     // A journal-only snapshot has no request key from the lost checkpoint.
     // The authenticated control still needs a settled dispatch on this exact
     // step under its original grant, preceding the control's journal time.
@@ -1379,17 +1381,34 @@ export function createBotCore({
     const haveCheckpoint = isPublicNewsBrief(original) && isPublicNewsBrief(edition) &&
       original.digest === marker.originalDigest && edition.digest === marker.inputDigest;
     let reason = 'NEWS_READER_VERDICT_CHECKPOINT_UNAVAILABLE';
-    let signed = output.newsPublication || output.publicationEdition || output.siteOrderHash;
+    const signedCosts = all(`SELECT json_extract(data, '$.nativeOrderRef') AS order_hash FROM costs WHERE scope = ? AND task_id = ? AND step_id = ?
+      AND json_extract(data, '$.provider') = 'signed_editorial_submission'
+      AND json_extract(data, '$.dispatchedAt') IS NOT NULL`, ctx.scope, task.id, step.id);
+    let signed = Boolean(output.newsPublication || output.publicationEdition || output.siteOrderHash || signedCosts.length);
     let siteUnreadable = false;
-    if (!signed) {
-      try { signed = readNewsOrder?.(mandate.id, task.id) || readNewsPublication?.(mandate.id, task.id); }
-      catch {
+    try {
+      const order = readNewsOrder?.(mandate.id, task.id);
+      const publication = readNewsPublication?.(mandate.id, task.id);
+      signed ||= Boolean(order || publication);
+      const missingOrder = signed && !order && ['queued', 'leased'].includes(step.state);
+      const mismatchedOrder = order && ((output.siteOrderHash && output.siteOrderHash !== order.hash) ||
+        (output.publicationEdition && output.publicationEdition.digest !== order.digest) ||
+        signedCosts.some(cost => cost.order_hash !== order.hash));
+      if (missingOrder || mismatchedOrder) {
         siteUnreadable = true;
-        reason = 'NEWS_READER_VERDICT_SITE_READBACK_UNAVAILABLE';
+      } else if (step.state === 'leased') {
+        // Lease fencing can use this readback without reopening the outbox.
+        restoredNewsOrders.set(step.id, order ?? null);
       }
+    } catch {
+      siteUnreadable = true;
     }
-    if (signed && (isPublicNewsBrief(original) || output.newsPublication || output.publicationEdition)) return;
-    if (haveCheckpoint && !signed && !siteUnreadable) {
+    if (siteUnreadable) reason = 'NEWS_READER_VERDICT_SITE_READBACK_UNAVAILABLE';
+    else if (signed && isPublicNewsBrief(original)) return;
+    else if (haveCheckpoint && !signed) {
+      // The replay watermark records receipt of the intent. Older versions
+      // could record it without restoring a usable checkpoint.
+      if (applied || task.version >= controlVersion) return;
       reason = 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE';
       try {
         const current = newsReaderVerdictSource(task, mandate, at, true);
@@ -1725,18 +1744,19 @@ export function createBotCore({
       entries.sort((left, right) => (byKind[left.kind] ?? 100) - (byKind[right.kind] ?? 100) || left.at - right.at ||
         (left.data.controlVersion ?? 0) - (right.data.controlVersion ?? 0));
       let exported = 0;
+      const restoredNewsOrders = new Map();
       for (const entry of entries) {
         const prior = get('SELECT digest FROM recovered_journal WHERE scope = ? AND key = ?', ctx.scope, entry.key);
-        if (prior) {
-          if (prior.digest !== entry.digest) fail(503, 'JOURNAL_INTEGRITY_ERROR', 'A previously applied remote record changed.');
-          continue;
-        }
-        if (entry.kind === 'mandate') insertMandate(entry.data.row);
+        if (prior && prior.digest !== entry.digest) fail(503, 'JOURNAL_INTEGRITY_ERROR', 'A previously applied remote record changed.');
+        if (entry.kind === 'task_control' && entry.data.action === READER_VERDICT_RECOVERY_ACTION) {
+          restoreNewsReaderVerdictControl(entry, ctx, restoredNewsOrders);
+        } else if (prior) continue;
+        else if (entry.kind === 'mandate') insertMandate(entry.data.row);
         else if (entry.kind === 'task') insertTask(entry.data.row, entry.data.step);
-        else if (entry.kind === 'task_control' && entry.data.action === READER_VERDICT_RECOVERY_ACTION) restoreNewsReaderVerdictControl(entry, ctx);
         else if (entry.kind === 'task_control') applyTaskControl(taskRow(entry.data.taskId, ctx), entry.data.action, ctx, entry.at,
           entry.data.continuation, entry.data.newsPrerequisiteRecovery);
         else effects.restoreEffectEntry(ctx, entry);
+        if (prior) continue;
         rememberReplayEntry(entry);
         exported += 1;
       }
@@ -1747,7 +1767,7 @@ export function createBotCore({
       }
       // Remote input is only reconciled after fencing. Any interrupted local leases lose the old owner at once.
       run("UPDATE steps SET lease_until = ? WHERE scope = ? AND state = 'leased'", at, ctx.scope);
-      recoverLeases(ctx, at);
+      recoverLeases(ctx, at, restoredNewsOrders);
       const unsettledEffects = get("SELECT count(*) AS n FROM effects WHERE scope = ? AND state IN ('unknown','accepted','in_flight')", ctx.scope).n;
       const unsettledCosts = get("SELECT count(*) AS n FROM costs WHERE scope = ? AND state IN ('unknown','dispatched')", ctx.scope).n;
       pushEvent(ctx, 'recovery.replayed', { exported, unsettledEffects, unsettledCosts }, null, null, at);
