@@ -6,12 +6,13 @@ import {
 import {
   basePlan, capabilityBinding, capabilityKey, channelsOf, decideOpportunity, normalizeMandate, normalizePlan,
 } from './core-plans.mjs';
-import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledTruncatedResponse } from "./draft-continuation.mjs";
+import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledProviderResponse, isSettledTruncatedResponse } from "./draft-continuation.mjs";
+import { parseStrictJson } from '../domain/strict-json.mjs';
 import { createEffectService } from './core-effects.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
 import { isPrivateNewsTask } from './news-scoped-facts.mjs';
-import { isNewsBrief, isPublicNewsBrief, websiteEditionFor } from './news-brief.mjs';
+import { isNewsBrief, isPublicNewsBrief, publicNewsReaderReviewIssues, websiteEditionFor } from './news-brief.mjs';
 
 export { BotError } from './core-store.mjs';
 export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
@@ -20,6 +21,8 @@ const READ_ROLES = ['owner', 'worker', 'reviewer', 'connector', 'reader', 'syste
 const TASK_WRITERS = ['owner', 'system'];
 const WORK_ROLES = ['worker', 'reviewer', 'connector', 'system'];
 const PREREQUISITE_ISSUE = 'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED';
+const READER_REVIEW_MISSING = 'PUBLIC_NEWS_READER_REVIEW_MISSING';
+const READER_VERDICT_RECOVERY_ACTION = 'recover-news-reader-verdict';
 const STEP_ROLES = {
   discover: ['worker', 'system'],
   research: ['worker', 'system'],
@@ -908,23 +911,29 @@ export function createBotCore({
     const step = assertLease(rowStep(input.id, ctx), input.epoch, ctx, at);
     const task = taskRow(step.task_id, ctx);
     const mandate = requireLiveTask(task, ctx, step.kind, at);
+    const verdictRecovery = input.requireCurrentUnsignedIssue === true && Boolean(parse(step.output ?? '{}').newsReaderVerdictRecovery);
     if (mode !== 'real' || step.kind !== 'discover' ||
         !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
         !effects.contentCostAuthorized(step, task, mandate) ||
         input.requirePublicSite === true && !isPublicNewsDiscovery(step, task, mandate) ||
-        input.requireCurrentUnsignedIssue === true && !currentUnsignedNewsIssue(task, mandate, at)) {
+        input.requireCurrentUnsignedIssue === true && !currentUnsignedNewsIssue(task, mandate, at, verdictRecovery)) {
       fail(403, 'NEWS_SITE_SCOPE_CHANGED', '事实核验须由当前授权的每日资讯执行者发起。');
     }
     return { mandate: mandateView(mandate), task: taskView(task) };
   }
 
-  function currentUnsignedNewsIssue(task, mandate, at) {
+  function currentUnsignedNewsIssue(task, mandate, at, requireBeijingDay = false) {
     const occurrence = /^schedule:(\d+)$/u.exec(task.trigger_key);
     if (mode !== 'real' || typeof readNewsOrder !== 'function' || !occurrence ||
         !effects.contentCostAuthorized({ kind:'discover' }, task, mandate)) return false;
-    const day = new Intl.DateTimeFormat('en-CA', { timeZone:parse(mandate.config).timeZone, year:'numeric', month:'2-digit', day:'2-digit' });
+    const timeZone = parse(mandate.config).timeZone;
     const time = Number(occurrence[1]);
-    return day.format(time) === day.format(at) && !readNewsOrder(mandate.id, task.id) && !readNewsPublication?.(mandate.id, task.id) &&
+    const sameDate = zone => {
+      const day = new Intl.DateTimeFormat('en-CA', { timeZone:zone, year:'numeric', month:'2-digit', day:'2-digit' });
+      return day.format(time) === day.format(at);
+    };
+    return sameDate(timeZone) && (!requireBeijingDay || timeZone === 'Asia/Shanghai' || sameDate('Asia/Shanghai')) &&
+      !readNewsOrder(mandate.id, task.id) && !readNewsPublication?.(mandate.id, task.id) &&
       !get("SELECT id FROM tasks WHERE scope = ? AND mandate_id = ? AND trigger_key LIKE 'schedule:%' AND CAST(substr(trigger_key, 10) AS INTEGER) > ? LIMIT 1",
         task.scope, mandate.id, time);
   }
@@ -951,6 +960,63 @@ export function createBotCore({
     if (budget.currencyConflict || budget.unknownMinor || budget.availableMinor <= 0 ||
         get(`SELECT id FROM costs WHERE task_id = ? AND (state NOT IN ('settled','released') OR
           (state = 'released' AND json_extract(data, '$.dispatchedAt') IS NOT NULL)) LIMIT 1`, task.id)) return undefined;
+    return { stepId:step.id, inputDigest:edition.digest, originalDigest:original.digest, mandateRevision:mandate.version };
+  }
+
+  function newsReaderVerdictSource(task, mandate, at) {
+    if (typeof readProviderReceipt !== 'function' || mandate.state !== 'active' ||
+        (mandate.expires_at !== null && mandate.expires_at <= at) || (task.deadline_at !== null && task.deadline_at <= at) ||
+        !['partial', 'waiting_input'].includes(task.state) || !currentUnsignedNewsIssue(task, mandate, at, true)) return undefined;
+    const step = get("SELECT * FROM steps WHERE task_id = ? AND kind = 'discover' AND step_key = 'initial'", task.id);
+    if (!step || !isPublicNewsDiscovery(step, task, mandate)) return undefined;
+    const output = parse(step.output ?? '{}');
+    const original = output.newsBrief;
+    const edition = output.reviewedNewsEdition ?? original;
+    const v1 = output.newsPrerequisiteRecovery;
+    const request = output.newsGuidedCopyRequests?.recovery;
+    const config = parse(mandate.config);
+    const grant = config.trustScope.newsSite;
+    const scope = hash([mandate.id, mandate.version, config.objective, task.id, task.mandate_version, task.title, task.trigger_key, grant]);
+    if (output.newsWriterQuoteVersion !== 1 || ![undefined, 1].includes(output.newsReaderEvidenceVersion) ||
+        output.newsQuoteContext !== 'complete' || output.newsWriterQuoteScope !== scope ||
+        !/^[a-f0-9]{64}$/u.test(output.newsWriterQuoteRequest?.sourceIdentity ?? '') || output.newsReaderVerdictRecovery !== undefined ||
+        output.newsPublication !== undefined || output.publicationEdition !== undefined ||
+        !isPublicNewsBrief(original) || !isPublicNewsBrief(edition) || (edition !== original && edition.originalDigest !== original.digest) ||
+        v1?.stepId !== step.id || v1.originalDigest !== original.digest || v1.mandateRevision !== mandate.version ||
+        v1.inputDigest !== output.newsEditorialRepair?.revisedDigest ||
+        !/^[a-f0-9]{64}$/u.test(request?.identity ?? '') || !/^[a-f0-9]{64}$/u.test(request?.requestKey ?? '')) return undefined;
+    const frozen = brief => [brief.sources, brief.supplementalSources ?? [], brief.sections.map(section => section.evidence), brief.figure];
+    if (hash(frozen(original)) !== hash(frozen(edition))) return undefined;
+    const blank = task.state === 'partial' && step.state === 'failed' && output.code === 'MODEL_CONTENT_EMPTY' &&
+      v1.revisedDigest === undefined && v1.inputDigest === edition.digest;
+    const missing = task.state === 'waiting_input' && step.state === 'waiting_input' && output.code === 'NEWS_EDITORIAL_QUALITY_REQUIRED' &&
+      v1.revisedDigest === edition.digest && output.newsReaderReview?.digest === edition.digest &&
+      output.newsReaderReview.issues?.length === 1 && output.newsReaderReview.issues[0] === READER_REVIEW_MISSING &&
+      output.editorialIssues?.length === 1 && output.editorialIssues[0] === READER_REVIEW_MISSING;
+    if (!blank && !missing) return undefined;
+
+    const budget = effects.budgetView(mandate, at);
+    if (budget.currencyConflict || budget.reservedMinor || budget.unknownMinor || budget.availableMinor <= 0 ||
+        get(`SELECT id FROM costs WHERE task_id = ? AND (state NOT IN ('settled','released') OR
+          (state = 'released' AND json_extract(data, '$.dispatchedAt') IS NOT NULL)) LIMIT 1`, task.id)) return undefined;
+    const settled = all("SELECT * FROM costs WHERE task_id = ? AND step_id = ? AND state = 'settled' AND json_extract(data,'$.requestKey') = ?",
+      task.id, step.id, request.requestKey);
+    if (settled.length !== 1) return undefined;
+    const cost = settled[0];
+    const ledger = parse(cost.data);
+    if (ledger.grantRevision !== mandate.version || ledger.revocationEpoch !== mandate.revocation_epoch ||
+        ledger.epoch !== step.epoch || !Number.isSafeInteger(ledger.dispatchedAt) || !Number.isSafeInteger(ledger.settledAt)) return undefined;
+    try {
+      const receipt = readProviderReceipt(cost.id);
+      if (!isSettledProviderResponse(cost, ledger, receipt, 'stop')) return undefined;
+      const message = JSON.parse(receipt.body).choices[0].message;
+      if (message?.role !== 'assistant' || message.refusal) return undefined;
+      const content = message.content;
+      if (blank ? content !== null && (typeof content !== 'string' || content.trim()) :
+        typeof content !== 'string' || !publicNewsReaderReviewIssues(parseStrictJson(content).readerReview).includes(READER_REVIEW_MISSING)) return undefined;
+    } catch {
+      fail(409, 'NEWS_READER_VERDICT_RECEIPT_UNAVAILABLE', 'The original settled provider response could not be verified.');
+    }
     return { stepId:step.id, inputDigest:edition.digest, originalDigest:original.digest, mandateRevision:mandate.version };
   }
 
@@ -1168,7 +1234,7 @@ export function createBotCore({
       const mandate = mandateRow(task.mandate_id, ctx, true);
       assertRevision(task, input);
       const at = now();
-      let action, continuation, newsPrerequisiteRecovery;
+      let action, continuation, newsPrerequisiteRecovery, newsReaderVerdictRecovery;
       if (input.action === DRAFT_CONTINUATION_ACTION) {
         assertOperational();
         assertActive(mandate);
@@ -1179,6 +1245,15 @@ export function createBotCore({
         }
         continuation = { sourceStepId: source.failed.id, jobId: source.jobId, costId: source.cost.id, ...source.target,
           stepId: 'step-' + hash([ctx.scope, task.id, DRAFT_CONTINUATION_KEY]).slice(0, 42), quotaFingerprint: source.quotaFingerprint };
+        action = input.action;
+      } else if (input.action === READER_VERDICT_RECOVERY_ACTION) {
+        assertOperational();
+        assertActive(mandate, at);
+        assertNoPendingRevocation(ctx);
+        newsReaderVerdictRecovery = newsReaderVerdictSource(task, mandate, at);
+        if (!newsReaderVerdictRecovery) {
+          fail(409, 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE', 'This issue has no eligible settled reader-review format failure to recover.');
+        }
         action = input.action;
       } else if (input.action === 'resume') {
         assertOperational();
@@ -1200,22 +1275,41 @@ export function createBotCore({
       const journalKey = `task-control:${hash([ctx.scope, task.id, input.idempotencyKey])}`;
       const data = { taskId: task.id, action, ...(continuation ? { continuation } : {}),
         ...(newsPrerequisiteRecovery ? { newsPrerequisiteRecovery } : {}),
+        ...(newsReaderVerdictRecovery ? { newsReaderVerdictRecovery } : {}),
         controlVersion: task.version + 1, authorizedBy: ctx.actorId, requestHash: hash(input) };
       try {
         const entry = durable(ctx, journalKey, 'task_control', data, at);
         rememberReplayEntry(entry);
       } catch (error) {
-        if (mode !== 'real' || error.status !== 503 || action === 'resume' || continuation) throw error;
+        if (mode !== 'real' || error.status !== 503 || action === 'resume' || continuation || newsReaderVerdictRecovery) throw error;
         run('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)', `pending_control:${journalKey}`,
           json({ scope: ctx.scope, key: journalKey, data, at }));
       }
-      applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery);
+      applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery, newsReaderVerdictRecovery);
       return taskView(taskRow(id, ctx), true);
     }));
   }
 
-  function applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery) {
+  function applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery, newsReaderVerdictRecovery) {
     if (action === DRAFT_CONTINUATION_ACTION) return applyDraftContinuation(task, continuation, ctx, at);
+    if (action === READER_VERDICT_RECOVERY_ACTION) {
+      const step = newsReaderVerdictRecovery && get("SELECT * FROM steps WHERE id = ? AND task_id = ? AND kind = 'discover' AND state IN ('failed','waiting_input')",
+        newsReaderVerdictRecovery.stepId, task.id);
+      const output = parse(step?.output ?? '{}');
+      // The control may be recovered from the journal without the underlying
+      // editorial checkpoint. Missing or superseded originals never requeue.
+      const current = step && newsReaderVerdictSource(task, mandateRow(task.mandate_id, ctx), now());
+      if (!current || hash(current) !== hash(newsReaderVerdictRecovery)) {
+        if (restoring) return;
+        fail(409, 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE', 'The original issue changed before its settled review could be recovered.');
+      }
+      run("UPDATE steps SET state = 'queued', due_at = ?, holder = NULL, lease_until = NULL, output = ? WHERE id = ?",
+        at, json({ ...output, newsReaderVerdictRecovery }), step.id);
+      setTaskState(task, 'queued');
+      pushEvent(ctx, 'task.resumed', { action }, task);
+      projectTask(taskRow(task.id, ctx), ctx);
+      return;
+    }
     if (action !== 'resume') {
       cancelLeases(task, ctx, at, action === 'pause' ? 'paused' : 'cancelled');
       return;
@@ -1554,7 +1648,7 @@ export function createBotCore({
         if (entry.kind === 'mandate') insertMandate(entry.data.row);
         else if (entry.kind === 'task') insertTask(entry.data.row, entry.data.step);
         else if (entry.kind === 'task_control') applyTaskControl(taskRow(entry.data.taskId, ctx), entry.data.action, ctx, entry.at,
-          entry.data.continuation, entry.data.newsPrerequisiteRecovery);
+          entry.data.continuation, entry.data.newsPrerequisiteRecovery, entry.data.newsReaderVerdictRecovery);
         else effects.restoreEffectEntry(ctx, entry);
         rememberReplayEntry(entry);
         exported += 1;
