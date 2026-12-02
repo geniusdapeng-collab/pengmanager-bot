@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { json } from '../src/bot/core-store.mjs';
 import { hashObject, hashText } from '../src/domain/hash.mjs';
-import { applyPublicNewsQuoteChoice, buildNewsBrief, completePublicNewsQuotes, isNewsBrief, publicNewsEditorialIssues, publicNewsQuoteOptions,
+import { applyPublicNewsQuoteChoice, buildNewsBrief, completePublicNewsQuotes, isNewsBrief, prepareNewsReaderVerdict, publicNewsEditorialIssues, publicNewsQuoteOptions,
   publicNewsReaderReviewIssues, publicNewsSelectedQuoteFacts, readNewsWriterSources, requestNewsCopyReview, requestNewsNotes,
   websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { releaseCandidate } from '../src/bot/news-sources.mjs';
@@ -180,6 +180,62 @@ test('current copyedit uses the same message bytes before and after the draft ch
   await requestNewsCopyReview(model, { objective, brief, facts });
   await requestNewsCopyReview(model, { objective, brief:checkpointed, facts });
   assert.equal(requests[0], requests[1]);
+});
+
+test('new reader-evidence copyedit asks for flat verdict first and preserves the original recovery wire', async () => {
+  const quote = 'Preserve the trace identifier across a resumed run.';
+  const selected = publicNewsSelectedQuoteFacts([{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }], [quote]);
+  const brief = make(selected, { ...copy, readerGuide, sections:[{ ...copy.sections[0], points:[quote] }] });
+  const requests = [];
+  const model = { completeTask(request) { requests.push(request); } };
+  const input = { objective, brief, facts:selected, readerEvidenceRepair:true, ownerPrerequisiteRecovery:true };
+  await requestNewsCopyReview(model, input);
+  await requestNewsCopyReview(model, { ...input, readerEvidenceVersion:1 });
+  await requestNewsCopyReview(model, { ...input, readerEvidenceVersion:2 });
+  assert.deepEqual(requests[1], requests[0]);
+  assert.match(requests[2].messages[0].content, /Return only JSON \{readerReview:\{situation,decision,prerequisites,/u);
+  assert.match(requests[2].messages[0].content, /不要在 prerequisites 下嵌套产品或读者条件/u);
+  assert.deepEqual(requests[2].messages[1], requests[0].messages[1]);
+});
+
+test('reader verdict reuses pinned release evidence, preserves provider usage, and fails closed on malformed choices', async () => {
+  const quote = 'Preserve the trace identifier across a resumed run.';
+  const selected = publicNewsSelectedQuoteFacts([{ ...fact, releaseBody:excerpt, releaseBodyHash:hashText(excerpt) }], [quote]);
+  const brief = make(selected, { ...copy, readerGuide, sections:[{ ...copy.sections[0], points:[quote] }] });
+  const receipt = { sha256:hashText('provider receipt') };
+  const wireSha256 = hashText('verdict wire');
+  const valid = { situation:'pass', decision:'pass', prerequisites:'pass', prerequisiteEvidenceChoices:[1] };
+  const input = { objective, brief, facts:selected };
+  const responses = [valid, { ...valid, prerequisites:{ product:'pass' } }, { ...valid, prerequisiteEvidenceChoices:[2] },
+    { ...valid, prerequisiteEvidenceChoices:[1, 1] }, { ...valid, prerequisiteEvidenceChoices:[] },
+    { ...valid, revision:'unrequested copy' }, { ...valid, prerequisites:'unknown', prerequisiteEvidenceChoices:[] }];
+  const signal = new AbortController().signal;
+  for (const [index, response] of responses.entries()) {
+    const prepared = await prepareNewsReaderVerdict({ chatEndpoint:'https://example.invalid/chat', prepareTask(request) {
+      assert.equal(request.scene, 'content.repair.copyedit');
+      assert.match(request.messages[0].content, /只独立判定给出的公开稿件，不改写正文/u);
+      const sent = JSON.parse(request.messages[1].content);
+      assert.equal(sent.title, brief.title);
+      assert.deepEqual(sent.readerGuide, readerGuide);
+      assert.deepEqual(sent.evidenceOptions, [{ id:1, evidenceIndex:0, project, version, publishedAt:fact.publishedAt, quote }]);
+      assert.doesNotMatch(request.messages[1].content, /Restore the original tool name/u);
+      return { wireSha256, execute(options) {
+        assert.equal(options.signal, signal);
+        return { value:response, usageReceipt:receipt };
+      } };
+    } }, input);
+    assert.equal(prepared.endpoint, 'https://example.invalid/chat');
+    assert.equal(prepared.wireSha256, wireSha256);
+    const result = await prepared.execute({ signal });
+    assert.equal(result.usageReceipt, receipt);
+    if (index === 0) assert.deepEqual(result.value, { situation:'pass', decision:'pass', prerequisites:'pass',
+      prerequisiteEvidence:[{ evidenceIndex:0, quote }] });
+    assert.deepEqual(publicNewsReaderReviewIssues(result.value, selected),
+      index === 0 ? [] : index === responses.length - 1 ? ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED'] : ['PUBLIC_NEWS_READER_REVIEW_MISSING']);
+  }
+  const model = { prepareTask:assert.fail };
+  await assert.rejects(prepareNewsReaderVerdict(model, { ...input,
+    facts:[{ ...selected[0], readerReleaseBody:'Restore the original tool name on replay.' }] }), { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
 });
 
 test('legacy brief remains verifiable, while a new signed article requires useful non-repeating copy and guide steps', () => {

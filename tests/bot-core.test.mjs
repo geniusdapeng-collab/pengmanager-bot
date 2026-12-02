@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { CHANNEL_IDS, createBotCore, decideOpportunity } from '../src/bot/core.mjs';
+import { hash } from '../src/bot/core-store.mjs';
+import { buildNewsBrief } from '../src/bot/news-brief.mjs';
+import { hashText } from '../src/domain/hash.mjs';
 
 const DAY = 86_400_000;
 const NOW = Date.parse('2026-11-27T00:00:00Z');
@@ -384,6 +387,135 @@ function injectedJournal() {
     access(value) { unavailable = !value; },
     loseAck(kind) { lostAcknowledgment = kind; },
   };
+}
+
+function readerVerdictIssue(t, scenario) {
+  const origin = 'https://review.example.test';
+  const fingerprint = 'a'.repeat(64);
+  const receipts = new Map();
+  const journal = injectedJournal();
+  let signed = false;
+  const { core, time } = instance(t, { mode:'real', journal, publicNewsSite:{ origin, fingerprint:() => fingerprint },
+    readProviderReceipt:id => receipts.get(id), readNewsOrder:() => signed ? { digest:hashes.package } : null });
+  const objective = '给负责交接的值班人员，每天写一篇 AI BOT 最新资讯，配图后发布到网站。';
+  const { mandateId, taskId:initialTaskId } = core.createQuickTask({ objective, requestId:'reader-verdict-core', timeZone:'Asia/Shanghai' }, owner);
+  const grant = { origin, fingerprint, reviewLimitMinor:0 };
+  const bind = revision => core.configureNewsSite(mandateId, { origin, expectedRevision:revision, idempotencyKey:`reader-target-${revision}` }, grant, owner);
+  const mandate = bind(1);
+  const now = NOW + 20 * 3600000;
+  time(now);
+  const briefTask = core.runToday(mandateId, { idempotencyKey:'reader-task-today' }, owner);
+  const sourceUrl = 'https://github.com/example/bot/releases/tag/v1';
+  const excerpt = 'Operators can read the exact committed cursor in the summary.';
+  const claimId = 'C-reader-fixture';
+  const facts = [{ claimId, project:'example/bot', version:'v1', sourceUrl, state:'approved', sourceDigest:hashes.package,
+    publishedAt:new Date(NOW).toISOString(), text:excerpt, reviewedSource:{ claimId, registeredClaimUrl:sourceUrl, excerpt,
+      sha256:hashText(excerpt), claimSourceReview:{ hash:hashes.review } } }];
+  const copy = { title:'交接前核对任务的位置', intro:'值班人员先打开同一测试环境中的任务，再核对是否记录了保存位置。',
+    sections:[{ claimId, heading:'查看该任务的游标位置', body:'固定同一测试任务，查看它在摘要中显示的已保存位置，并与交接记录核对。读不到记录时请维护者按任务编号核实。', points:[excerpt] }],
+    readerGuide:{ audience:'负责测试交接的值班人员', problem:'交接前怎样验证摘要位置与记录一致。',
+      steps:[{ instruction:'打开约定测试环境中的任务摘要。', evidenceIndex:0 }, { instruction:'对照同一任务的原交接记录。', evidenceIndex:0 }],
+      verification:'如果摘要与交接记录一致，记录为通过，否则请维护者核对。' } };
+  const original = buildNewsBrief({ facts, now, copy });
+  function link(copy) {
+    const { digest, ...fields } = buildNewsBrief({ facts, now, copy });
+    const edition = { ...fields, originalDigest:original.digest };
+    return { ...edition, digest:hash(edition) };
+  }
+  const firstRevision = link({ ...copy, title:'值班交接时核对原任务的游标' });
+  const malformed = ['malformed verdict', 'a valid negative verdict'].includes(scenario);
+  const before = malformed ? original : firstRevision;
+  const prerequisiteIssue = 'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED';
+  const missing = 'PUBLIC_NEWS_READER_REVIEW_MISSING';
+  const step = core.claim({ taskId:briefTask.id }, worker);
+  const initial = { newsBrief:original, ...(malformed ? {} : { reviewedNewsEdition:before }), newsReaderReviewVersion:1,
+    newsWriterQuoteVersion:1, newsQuoteContext:'complete', newsWriterQuoteRequest:{ sourceIdentity:hashes.package },
+    newsWriterQuoteScope:hash([mandate.id, mandate.revision, objective, briefTask.id, briefTask.mandateRevision, briefTask.title, briefTask.triggerKey, grant]),
+    newsEditorialRepair:{ revisedDigest:before.digest }, newsReaderReview:{ digest:before.digest, issues:[prerequisiteIssue] },
+    editorialIssues:[prerequisiteIssue], code:'NEWS_EDITORIAL_QUALITY_REQUIRED' };
+  core.report({ id:step.id, epoch:step.epoch, status:'waiting_input', output:initial }, worker);
+  const held = core.getTask(briefTask.id, owner);
+  core.controlTask(held.id, { action:'resume', expectedRevision:held.revision, idempotencyKey:'reader-v1-resume' }, owner);
+  const retry = core.claim({ taskId:held.id }, worker);
+  assert.ok(retry.output.newsPrerequisiteRecovery);
+  const requestKey = hash([step.id, 'reader-v1-wire']);
+  const reserved = core.reserveCost({ id:step.id, epoch:retry.epoch, requestKey, provider:'https://provider.example.test',
+    currency:'CNY', reservedMinor:10 }, worker);
+  assert.equal(core.markCostDispatched({ id:step.id, epoch:retry.epoch, costId:reserved.id }, worker).execute, true);
+  const readerReview = scenario === 'a valid negative verdict' ? { situation:'pass', decision:'pass', prerequisites:'unknown', prerequisiteEvidence:[] }
+    : { situation:{ status:'pass' }, decision:{ status:'pass' }, prerequisites:{ status:'unknown' }, prerequisiteEvidence:[] };
+  const finalCopy = { ...copy, intro:'值班人员查看同一任务的摘要位置前，先确认自己能查看该测试记录。' };
+  const revised = link(finalCopy);
+  const content = malformed ? JSON.stringify({ ...finalCopy, readerReview }) : '  ';
+  const body = JSON.stringify({ id:'settled-guided-v1', choices:[{ finish_reason:'stop', message:{ role:'assistant', content } }],
+    usage:{ prompt_tokens:15, completion_tokens:2, total_tokens:17 } });
+  const receipt = { costId:reserved.id, requestKey, providerRef:'settled-guided-v1', actualMinor:1, currency:'CNY', body, responseHash:hashText(body) };
+  if (scenario !== 'original receipt missing') receipts.set(reserved.id, receipt);
+  if (scenario === 'original receipt changed') receipt.body += ' ';
+  if (scenario === 'original payment unknown') core.settleCost({ costId:reserved.id, status:'unknown' }, worker);
+  else core.settleCost({ costId:reserved.id, status:'settled', actualMinor:1, evidenceRef:receipt.responseHash, providerRef:receipt.providerRef }, worker);
+  const output = { ...retry.output, newsGuidedCopyRequests:{ recovery:{ requestKey, identity:hashes.review } } };
+  if (malformed) Object.assign(output, { reviewedNewsEdition:revised, newsReaderReview:{ digest:revised.digest, issues:[missing] }, editorialIssues:[missing],
+    newsPrerequisiteRecovery:{ ...output.newsPrerequisiteRecovery, revisedDigest:revised.digest } });
+  else output.code = 'MODEL_CONTENT_EMPTY';
+  core.report({ id:step.id, epoch:retry.epoch, status:malformed ? 'waiting_input' : 'failed', output }, worker);
+  if (scenario === 'scope changed') bind(2);
+  if (scenario === 'signed first') signed = true;
+  if (['subsequent day', 'superseded occurrence'].includes(scenario)) {
+    const later = NOW + 41 * 3600000;
+    time(later);
+    assert.ok(later < briefTask.deadlineAt);
+    if (scenario === 'superseded occurrence') assert.notEqual(core.runToday(mandateId, { idempotencyKey:'reader-task-next' }, owner).id, held.id);
+  }
+  if (scenario === 'other payment unknown') {
+    const other = core.claim({ taskId:initialTaskId }, worker);
+    const cost = core.reserveCost({ id:other.id, epoch:other.epoch, requestKey:'earlier-unresolved', provider:'provider', currency:'CNY', reservedMinor:5 }, worker);
+    core.markCostDispatched({ id:other.id, epoch:other.epoch, costId:cost.id }, worker);
+    core.settleCost({ costId:cost.id, status:'unknown' }, worker);
+    core.report({ id:other.id, epoch:other.epoch, status:'failed' }, worker);
+  }
+  return { core, journal, mandateId, held:core.getTask(held.id, owner), inputDigest:malformed ? revised.digest : before.digest, originalDigest:original.digest };
+}
+
+for (const scenario of ['blank final content', 'malformed verdict', 'lost journal acknowledgment', 'scope changed', 'signed first',
+  'subsequent day', 'superseded occurrence', 'original receipt missing', 'original receipt changed', 'original payment unknown',
+  'other payment unknown', 'a valid negative verdict']) {
+  test(`owner verdict recovery: ${scenario}`, t => {
+    const { core, journal, mandateId, held, inputDigest, originalDigest } = readerVerdictIssue(t, scenario);
+    const action = 'recover-news-reader-verdict';
+    const input = { action, ifMatch:`"${held.revision}"`, expectedRevision:`"${held.revision}"`, idempotencyKey:'reader-v2-resume' };
+    const recover = (data = input, ctx = owner) => core.controlTask(held.id, data, ctx);
+    const costs = core.listCosts(owner, mandateId);
+    const allowed = ['blank final content', 'malformed verdict', 'lost journal acknowledgment'].includes(scenario);
+    if (!allowed) {
+      rejects(recover, 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE');
+      assert.equal(core.getTask(held.id, owner).steps[0].output.newsReaderVerdictRecovery, undefined);
+      assert.deepEqual(core.listCosts(owner, mandateId), costs);
+      return;
+    }
+    rejects(() => recover(input, worker), 'ROLE_DENIED');
+    rejects(() => recover(input, { ...owner, actorId:'unauthorized-owner' }), 'OWNER_REQUIRED');
+    rejects(() => recover({ action, idempotencyKey:'absent-version' }), 'PRECONDITION_REQUIRED');
+    if (scenario === 'lost journal acknowledgment') {
+      journal.loseAck('task_control');
+      rejects(recover, 'JOURNAL_UNAVAILABLE');
+      assert.equal(core.getTask(held.id, owner).steps[0].state, 'failed');
+    }
+    const reopened = recover();
+    const marker = { stepId:held.steps[0].id, inputDigest, originalDigest, mandateRevision:held.mandateRevision };
+    assert.equal(reopened.id, held.id);
+    assert.equal(reopened.steps.length, held.steps.length);
+    assert.equal(reopened.steps[0].state, 'queued');
+    assert.deepEqual(reopened.steps[0].output, { ...held.steps[0].output, newsReaderVerdictRecovery:marker });
+    assert.deepEqual(recover(), reopened);
+    rejects(() => recover({ ...input, expectedRevision:reopened.revision }), 'IDEMPOTENCY_CONFLICT');
+    rejects(() => recover({ action, expectedRevision:reopened.revision, idempotencyKey:'reader-v2-again' }), 'NEWS_READER_VERDICT_RECOVERY_UNAVAILABLE');
+    const next = core.claim({ taskId:held.id }, worker);
+    assert.equal(next.id, held.steps[0].id);
+    assert.equal(next.epoch, held.steps[0].epoch + 1);
+    assert.deepEqual(next.output.newsReaderVerdictRecovery, marker);
+    assert.deepEqual(core.listCosts(owner, mandateId), costs);
+  });
 }
 
 function realLedgerMaterial(core, fields = {}) {

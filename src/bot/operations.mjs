@@ -339,7 +339,8 @@ function assertPrerequisiteRecovery(core, operations, step, auth) {
 }
 
 async function preparedNewsCopyReview(core, operations, step, auth, mandate, input, phase, sourceIdentity) {
-  const prepared = await operations.native.prepareNewsCopyReview(input);
+  const prepared = phase === 'verdict' ? await operations.native.prepareNewsReaderVerdict(input)
+    : await operations.native.prepareNewsCopyReview(input);
   if (typeof prepared?.endpoint !== 'string' || !prepared.endpoint || !SHA.test(prepared.wireSha256) ||
       typeof prepared.execute !== 'function') newsWriterScopeChanged();
   const requestKey = hash([step.id, prepared.endpoint, prepared.wireSha256]);
@@ -357,7 +358,7 @@ async function preparedNewsCopyReview(core, operations, step, auth, mandate, inp
     step.output = { ...step.output, newsGuidedCopyRequests:{ ...requests, [phase]:{ identity, requestKey } } };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
-  if (phase === 'recovery') assertPrerequisiteRecovery(core, operations, step, auth);
+  if (phase === 'recovery' || phase === 'verdict') assertPrerequisiteRecovery(core, operations, step, auth);
   else assertNewsWriterAuthority(core, operations, step, auth);
   try {
     return await prepared.execute();
@@ -369,23 +370,37 @@ async function preparedNewsCopyReview(core, operations, step, auth, mandate, inp
   }
 }
 
+async function readBoundNewsCopySources(operations, step, mandate, task, brief, facts) {
+  const restored = facts ?? await restoreNewsFacts(operations, mandate, task, brief);
+  const fullSources = await operations.native.readNewsCopyReviewSources({ brief, facts:restored });
+  if (step.output?.newsWriterQuoteRequest !== undefined &&
+      step.output.newsWriterQuoteRequest?.sourceIdentity !== newsWriterEvidence(fullSources)) {
+    newsWriterScopeChanged();
+  }
+  return fullSources;
+}
+
+function selectedNewsCopySources(step, brief, fullSources) {
+  const sources = step.output?.newsWriterQuoteVersion === 1
+    ? publicNewsSelectedQuoteFacts(fullSources, brief.sections.map(section => section.evidence.length === 1 ? section.evidence[0] : null))
+    : fullSources;
+  if (!sources) newsWriterQuotesRequired();
+  return sources;
+}
+
 async function copyEditNewsBrief(core, operations, step, auth, mandate, task, brief, { facts, editorialNotes, legacyReaderReview, ownerRecovery } = {}) {
   const native = operations.native;
   if (operations.mode === 'fixture' && !native.reviewNewsNotes) return { edition:websiteEditionFor(brief) };
   if (!operations.modelReady || !native.reviewNewsNotes || !native.readNewsCopyReviewSources) {
     fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured copy editor must review the news before delivery.');
   }
-  const guidedPhase = ownerRecovery ? 'recovery' : step.output?.newsReaderEvidenceVersion === 1 ? editorialNotes ? 'repair' : 'initial' : null;
+  const evidenceVersion = step.output?.newsReaderEvidenceVersion;
+  const guidedPhase = ownerRecovery ? 'recovery' : [1, 2].includes(evidenceVersion) ? editorialNotes ? 'repair' : 'initial' : null;
   if (guidedPhase && (!operations.perRequestMetering || typeof native.prepareNewsCopyReview !== 'function')) newsWriterScopeChanged();
   const { sources, review, reviewedDraft } = await dispatchNewsModel(operations, async () => {
     if (ownerRecovery) assertPrerequisiteRecovery(core, operations, step, auth);
     else assertNewsWriterAuthority(core, operations, step, auth);
-    const restored = facts ?? await restoreNewsFacts(operations, mandate, task, brief);
-    const fullSources = await native.readNewsCopyReviewSources({ brief, facts:restored });
-    if (step.output?.newsWriterQuoteRequest !== undefined &&
-        step.output.newsWriterQuoteRequest?.sourceIdentity !== newsWriterEvidence(fullSources)) {
-      newsWriterScopeChanged();
-    }
+    const fullSources = await readBoundNewsCopySources(operations, step, mandate, task, brief, facts);
     let reviewedDraft = brief;
     if (step.output?.newsQuoteContext === 'pending' && step.output.newsDraft?.digest === brief.digest && !editorialNotes) {
       reviewedDraft = completePublicNewsQuotes(brief, fullSources);
@@ -395,10 +410,7 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
       step.output = { ...step.output, newsDraft:reviewedDraft, newsQuoteContext:'complete' };
       await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
     }
-    const sources = step.output?.newsWriterQuoteVersion === 1
-      ? publicNewsSelectedQuoteFacts(fullSources, reviewedDraft.sections.map(section => section.evidence.length === 1 ? section.evidence[0] : null))
-      : fullSources;
-    if (!sources) newsWriterQuotesRequired();
+    const sources = selectedNewsCopySources(step, reviewedDraft, fullSources);
     const sourceIdentity = withEditorialContext(sources, [reviewedDraft.digest, sources.map(fact => fact.releaseBodyHash)]);
     const requestIdentity = hashObject(editorialNotes ? [sourceIdentity, editorialNotes] : sourceIdentity);
     if (editorialNotes && !ownerRecovery) {
@@ -421,6 +433,7 @@ async function copyEditNewsBrief(core, operations, step, auth, mandate, task, br
     let review;
     if (guidedPhase) {
       review = await preparedNewsCopyReview(core, operations, step, auth, mandate, { ...input, readerEvidenceRepair:true,
+        ...(evidenceVersion === 2 ? { readerEvidenceVersion:2 } : {}),
         ...(ownerRecovery ? { ownerPrerequisiteRecovery:true } : {}) }, guidedPhase, requestIdentity);
     } else {
       assertNewsWriterAuthority(core, operations, step, auth);
@@ -452,8 +465,44 @@ function newsReaderReviewOutput(edition, readerIssues, operations) {
   return { newsReaderReview:{ digest:edition.digest, issues:readerIssues } };
 }
 
+async function recoverNewsReaderVerdict(core, operations, step, auth, mandate, task, original, edition, structuralIssues) {
+  const recovery = step.output.newsReaderVerdictRecovery;
+  const prior = step.output.newsPrerequisiteRecovery;
+  if (recovery.stepId !== step.id || recovery.originalDigest !== original.digest ||
+      recovery.inputDigest !== edition.digest || recovery.mandateRevision !== mandate.revision ||
+      prior?.stepId !== step.id || prior.originalDigest !== original.digest ||
+      step.output.newsQuoteContext !== 'complete' || step.output.newsWriterQuoteVersion !== 1 ||
+      (recovery.reviewedDigest !== undefined && recovery.reviewedDigest !== edition.digest)) newsWriterScopeChanged();
+  if (structuralIssues.length) return structuralIssues;
+  assertPrerequisiteRecovery(core, operations, step, auth);
+  if (recovery.reviewedDigest === edition.digest) {
+    const saved = step.output.newsReaderReview;
+    return saved?.digest === edition.digest && Array.isArray(saved.issues) ? saved.issues : publicNewsReaderReviewIssues();
+  }
+  if (!operations.modelReady || !operations.perRequestMetering || typeof operations.native.prepareNewsReaderVerdict !== 'function' ||
+      typeof operations.native.readNewsCopyReviewSources !== 'function') {
+    fail(422, 'BOT_MODEL_UNCONFIGURED', 'A configured reader reviewer must evaluate this frozen edition.');
+  }
+  const issues = await dispatchNewsModel(operations, async () => {
+    assertPrerequisiteRecovery(core, operations, step, auth);
+    const fullSources = await readBoundNewsCopySources(operations, step, mandate, task, edition);
+    const sources = selectedNewsCopySources(step, edition, fullSources);
+    const identity = withEditorialContext(sources, [edition.digest, sources.map(source => source.releaseBodyHash)]);
+    const result = await preparedNewsCopyReview(core, operations, step, auth, mandate,
+      { objective:mandate.objective, brief:edition, facts:sources }, 'verdict', identity);
+    return publicNewsReaderReviewIssues(result?.value, sources);
+  });
+  step.output = { ...step.output, ...newsReaderReviewOutput(edition, issues, operations),
+    newsReaderVerdictRecovery:{ ...recovery, reviewedDigest:edition.digest } };
+  await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+  return issues;
+}
+
 async function checkNewsEdition(core, operations, step, auth, mandate, task, original, edition) {
   const structuralIssues = publicNewsEditorialIssues(edition);
+  if (step.output?.newsReaderVerdictRecovery) {
+    return recoverNewsReaderVerdict(core, operations, step, auth, mandate, task, original, edition, structuralIssues);
+  }
   const review = step.output?.newsReaderReview;
   const readerIssues = review?.digest === edition.digest && Array.isArray(review.issues) ? review.issues : publicNewsReaderReviewIssues();
   const issues = [...structuralIssues, ...readerIssues];
@@ -516,7 +565,9 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     readerReviewVersion = 1;
     step.output = { ...step.output, newsReaderReviewVersion:readerReviewVersion,
       ...(newWriter ? { newsWriterQuoteVersion:1, newsWriterQuoteScope:newsWriterAuthority(operations, mandate, task),
-        ...(typeof operations.native.prepareNewsCopyReview === 'function' ? { newsReaderEvidenceVersion:1 } : {}) } : {}) };
+        ...(typeof operations.native.prepareNewsCopyReview === 'function' ? {
+          newsReaderEvidenceVersion:typeof operations.native.prepareNewsReaderVerdict === 'function' ? 2 : 1,
+        } : {}) } : {}) };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
   if (!signed) assertNewsWriterAuthority(core, operations, step, auth);
@@ -524,9 +575,10 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     ...(readerReviewVersion === 1 ? { newsReaderReviewVersion:1 } : {}),
     ...(step.output?.newsWriterQuoteVersion === 1 ? { newsWriterQuoteVersion:1, newsWriterQuoteScope:step.output.newsWriterQuoteScope } : {}),
     ...(step.output?.newsWriterQuoteRequest ? { newsWriterQuoteRequest:step.output.newsWriterQuoteRequest } : {}),
-    ...(step.output?.newsReaderEvidenceVersion === 1 ? { newsReaderEvidenceVersion:1 } : {}),
+    ...([1, 2].includes(step.output?.newsReaderEvidenceVersion) ? { newsReaderEvidenceVersion:step.output.newsReaderEvidenceVersion } : {}),
     ...(step.output?.newsGuidedCopyRequests ? { newsGuidedCopyRequests:step.output.newsGuidedCopyRequests } : {}),
     ...(step.output?.newsPrerequisiteRecovery ? { newsPrerequisiteRecovery:step.output.newsPrerequisiteRecovery } : {}),
+    ...(step.output?.newsReaderVerdictRecovery ? { newsReaderVerdictRecovery:step.output.newsReaderVerdictRecovery } : {}),
     ...(step.output?.newsQuoteContext ? { newsQuoteContext:step.output.newsQuoteContext } : {}),
   });
   const usesLegacyReview = () => realPublic && readerReviewVersion !== 1;

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { createBotCore } from '../src/bot/core.mjs';
 import { DAY, fail, hash } from '../src/bot/core-store.mjs';
 import { createDaemon } from '../src/bot/daemon.mjs';
+import { readRecord } from '../src/bot/files.mjs';
 import { createMeter } from '../src/bot/meter.mjs';
-import { buildNewsBrief, requestNewsCopyReview, requestNewsNotes } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, prepareNewsReaderVerdict, requestNewsCopyReview, requestNewsNotes } from '../src/bot/news-brief.mjs';
 import { createNewsSubmission } from '../src/bot/news-submission.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
 import { createNativeBotAdapter } from '../src/bot/operations-native.mjs';
@@ -117,7 +118,8 @@ const approvedReaderReview = { situation:'pass', decision:'pass', prerequisites:
 
 for (const scenario of ['linked edition restarts', 'unchanged edition passes', 'unchanged edition still holds',
   'signed order stays frozen', 'website authority changes', 'unknown budget stays fenced', 'prior calendar day stays held',
-  'superseded edition stays held', 'calendar rolls before signing', 'fresh issue uses guided review']) {
+  'superseded edition stays held', 'calendar rolls before signing', 'fresh issue uses guided review',
+  'fresh issue pins flat guided review', 'settled blank copy gets a frozen verdict', 'settled malformed copy gets a frozen verdict']) {
   test(`one paid prerequisite review ${scenario}`, async t => {
     const directory = mkdtempSync(join(realpathSync(tmpdir()), 'reader-prerequisite-recovery-'));
     let now = start;
@@ -129,7 +131,9 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
         mandateId:order.mandateId, taskId:order.taskId, briefHash:hashObject(order.brief), state:'blocked',
         code:'NEWS_READER_GUIDE_INVALID', siteStage:'reader_quality', cost:{ currency:'CNY', state:'settled', actualMinor:0, receiptRef:'site-test' } }) };
     } });
-    const config = { mode:'real', clock:() => now, journal:createJournal(), dbPath:join(directory, 'bot.sqlite'), readNewsOrder:site.readOrder };
+    const config = { mode:'real', clock:() => now, journal:createJournal(), dbPath:join(directory, 'bot.sqlite'),
+      readNewsOrder:site.readOrder, readProviderReceipt:id => readRecord(join(directory, 'provider-receipts', id + '.json')),
+      publicNewsSite:{ origin, fingerprint:id => site.describe(id).fingerprint } };
     let core = createBotCore(config);
     t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
     const { mandateId, taskId:initialTaskId } = core.createQuickTask({ objective, requestId:'guide-public-recovery', timeZone:'Asia/Shanghai' }, owner);
@@ -139,8 +143,13 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
     bind(1);
     now += 20 * 3600000;
     const { id:taskId } = core.runToday(mandateId, { idempotencyKey:'recover-current-daily' }, owner);
-    const linked = scenario === 'linked edition restarts';
-    const fresh = scenario === 'fresh issue uses guided review';
+    const restartOld = scenario === 'linked edition restarts';
+    const blank = scenario === 'settled blank copy gets a frozen verdict';
+    const malformed = scenario === 'settled malformed copy gets a frozen verdict';
+    const formatIssue = blank || malformed;
+    const linked = restartOld || blank;
+    const freshV2 = scenario === 'fresh issue pins flat guided review';
+    const fresh = scenario === 'fresh issue uses guided review' || freshV2;
     const prerequisiteIssue = 'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED';
     const needsEvidence = { ...approvedReaderReview, prerequisites:'unknown', prerequisiteEvidence:[] };
     const { points, ...section } = copy.sections[0];
@@ -148,6 +157,7 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
     const automaticRevision = linked ? { ...originalCopy, title:'中断任务从保存的位置继续' } : originalCopy;
     const properRevision = { ...automaticRevision, intro:'任务重新连接后，值班人员可以检查是否沿用了保存的游标。' };
     let leaseInterrupted = false;
+    let verdictInterrupted = false;
     const releaseBody = '# Changes\n- ' + excerpt;
     const readVerified = ({ facts }) => facts.map(source => ({ ...source, releaseBody, releaseBodyHash:hashText(releaseBody) }));
     const makeWork = upgraded => {
@@ -157,14 +167,18 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
         async fetchImpl(_url, { body }) {
           const { messages } = JSON.parse(body);
           const input = JSON.parse(messages[1].content);
-          const phase = input.sources[0].quotes ? 'writer' : input.editorialNotes ? upgraded ? 'recovery' : 'repair' : 'initial';
-          const value = phase === 'writer' ? { ...originalCopy, sections:[{ ...section, pointChoice:1 }] } : {
-            ...(phase === 'recovery' ? properRevision : phase === 'repair' ? automaticRevision : originalCopy),
-            readerReview:(phase === 'recovery' && scenario !== 'unchanged edition still holds' || fresh) ? approvedReaderReview : needsEvidence,
-          };
+          const phase = input.evidenceOptions ? 'verdict' : input.sources[0].quotes ? 'writer' :
+            input.editorialNotes ? upgraded ? 'recovery' : 'repair' : 'initial';
+          const value = phase === 'verdict' ? { situation:'pass', decision:'pass', prerequisites:'pass', prerequisiteEvidenceChoices:[1] }
+            : phase === 'writer' ? { ...originalCopy, sections:[{ ...section, pointChoice:1 }] } : {
+              ...(phase === 'recovery' ? properRevision : phase === 'repair' ? automaticRevision : originalCopy),
+              readerReview:phase === 'recovery' && malformed ? { ...approvedReaderReview, situation:'The scenario is clear.',
+                decision:'The selected claim is useful.', prerequisites:{ productSide:'pass', readerSide:'unknown' } }
+                : (phase === 'recovery' && scenario !== 'unchanged edition still holds' || fresh) ? approvedReaderReview : needsEvidence,
+            };
           outgoing.push({ phase, input });
           return Response.json({ id:`fixture-reader-recovery-${outgoing.length}`, model:TEXT_PRIMARY_MODEL.officialModelId,
-            choices:[{ finish_reason:'stop', message:{ role:'assistant', content:JSON.stringify(value) } }],
+            choices:[{ finish_reason:'stop', message:{ role:'assistant', content:phase === 'recovery' && blank ? ' ' : JSON.stringify(value) } }],
             usage:{ prompt_tokens:8, completion_tokens:5, total_tokens:13 } });
         } });
       const model = new ModelDispatcher({ apiKey:'fixture-test-key', baseUrl:endpoint, fetchImpl(url, options, dispatch) {
@@ -180,6 +194,7 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
         reviewNewsNotes:input => requestNewsCopyReview(model, input),
         ...(upgraded ? { async prepareNewsCopyReview(input) {
           assert.equal(input.readerEvidenceRepair, true);
+          assert.equal(input.readerEvidenceVersion, freshV2 ? 2 : undefined);
           assert.equal(input.ownerPrerequisiteRecovery, fresh ? undefined : true);
           const result = await prepareFor(requestNewsCopyReview, input);
           return { ...result, async execute() {
@@ -187,11 +202,23 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
             assert.equal(request.requestKey, hash([core.getTask(taskId, owner).steps[0].id, result.endpoint, result.wireSha256]));
             const copyReview = await result.execute();
             if (scenario === 'calendar rolls before signing') now += 50;
-            if (linked && !leaseInterrupted) {
+            if (restartOld && !leaseInterrupted) {
               leaseInterrupted = true;
               fail(409, 'STALE_LEASE', 'Fixture restart after settling the exact recovery request.');
             }
             return copyReview;
+          } };
+        } } : {}),
+        ...(formatIssue || freshV2 ? { async prepareNewsReaderVerdict({ objective, brief, facts }) {
+          assert.equal(facts[0].readerReleaseBody, excerpt);
+          const result = await prepareNewsReaderVerdict(model, { objective, brief, facts });
+          return { ...result, async execute() {
+            const decision = await result.execute();
+            if (malformed && !verdictInterrupted) {
+              verdictInterrupted = true;
+              fail(409, 'STALE_LEASE', 'Fixture restart after the exact frozen verdict request settled.');
+            }
+            return decision;
           } };
         } } : {}),
       };
@@ -205,7 +232,7 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
     };
     const first = await makeWork(fresh)();
     if (fresh) {
-      assert.equal(first.output.newsReaderEvidenceVersion, 1);
+      assert.equal(first.output.newsReaderEvidenceVersion, freshV2 ? 2 : 1);
       assert.ok(first.output.newsGuidedCopyRequests.initial);
       assert.equal(first.output.code, 'NEWS_SITE_REVIEW_BLOCKED');
       assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial']);
@@ -268,7 +295,7 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
       assert.equal(posts.length, 0);
       return;
     }
-    if (linked) {
+    if (restartOld) {
       await assert.rejects(makeWork(true)(), { code:'STALE_LEASE' });
       assert.equal(outgoing.length, 4);
       now += 101;
@@ -282,7 +309,31 @@ for (const scenario of ['linked edition restarts', 'unchanged edition passes', '
     assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial', 'repair', 'recovery']);
     assert.equal(core.listCosts(owner, mandateId).length, 4);
     assert.ok(core.listCosts(owner, mandateId).every(cost => cost.state === 'settled'));
-    if (linked) assert.equal(transports.at(-1), transports.at(-2));
+    if (restartOld) assert.equal(transports.at(-1), transports.at(-2));
+    if (formatIssue) {
+      assert.equal(result.output.code, blank ? 'MODEL_CONTENT_EMPTY' : 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+      if (malformed) assert.deepEqual(result.output.editorialIssues, ['PUBLIC_NEWS_READER_REVIEW_MISSING']);
+      const formatTask = core.getTask(taskId, owner);
+      const selected = result.output.reviewedNewsEdition ?? original;
+      const action = { action:'recover-news-reader-verdict', expectedRevision:formatTask.revision, idempotencyKey:'receipt-format-recovery' };
+      const queued = core.controlTask(taskId, action, owner);
+      assert.deepEqual(core.controlTask(taskId, action, owner), queued);
+      assert.equal(queued.steps[0].output.newsReaderVerdictRecovery.inputDigest, selected.digest);
+      if (malformed) {
+        await assert.rejects(makeWork(true)(), { code:'STALE_LEASE' });
+        now += 101;
+        core.close();
+        core = createBotCore(config);
+      }
+      const witnessed = await makeWork(true)();
+      assert.equal(witnessed.output.code, 'NEWS_SITE_REVIEW_BLOCKED');
+      assert.equal(witnessed.output.newsReaderVerdictRecovery.reviewedDigest, selected.digest);
+      assert.equal(posts.length, 1);
+      assert.deepEqual(site.readOrder(mandateId, taskId).brief, selected);
+      assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial', 'repair', 'recovery', 'verdict']);
+      if (malformed) assert.equal(transports.at(-1), transports.at(-2));
+      return;
+    }
     if (scenario === 'calendar rolls before signing') {
       assert.equal(result.output.code, 'NEWS_SITE_SCOPE_CHANGED');
       assert.ok(result.output.newsPrerequisiteRecovery.revisedDigest);
