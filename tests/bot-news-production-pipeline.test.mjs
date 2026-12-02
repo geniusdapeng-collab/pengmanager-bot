@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBotCore } from '../src/bot/core.mjs';
-import { DAY, fail } from '../src/bot/core-store.mjs';
+import { DAY, fail, hash } from '../src/bot/core-store.mjs';
 import { createDaemon } from '../src/bot/daemon.mjs';
 import { createMeter } from '../src/bot/meter.mjs';
 import { buildNewsBrief, requestNewsCopyReview, requestNewsNotes } from '../src/bot/news-brief.mjs';
@@ -114,6 +114,199 @@ const readerGuide = { audience:'AI 工人值班人员', problem:'任务中途掉
     { instruction:'记录断线前后的处理位置和任务编号。', evidenceIndex:0 }],
   verification:'确认恢复后沿用之前保存的处理位置，并检查结果是否重复。' };
 const approvedReaderReview = { situation:'pass', decision:'pass', prerequisites:'pass', prerequisiteEvidence:[{ evidenceIndex:0, quote:excerpt }] };
+
+for (const scenario of ['linked edition restarts', 'unchanged edition passes', 'unchanged edition still holds',
+  'signed order stays frozen', 'website authority changes', 'unknown budget stays fenced', 'prior calendar day stays held',
+  'superseded edition stays held', 'calendar rolls before signing', 'fresh issue uses guided review']) {
+  test(`one paid prerequisite review ${scenario}`, async t => {
+    const directory = mkdtempSync(join(realpathSync(tmpdir()), 'reader-prerequisite-recovery-'));
+    let now = start;
+    const posts = [], outgoing = [], transports = [];
+    const site = createNewsSubmission({ directory:join(directory, 'site'), origin, clock:() => now, async send(_target, body) {
+      posts.push(body);
+      const order = JSON.parse(body);
+      return { status:200, type:'application/json', body:JSON.stringify({ schema:'pengmanager.news-receipt/v1',
+        mandateId:order.mandateId, taskId:order.taskId, briefHash:hashObject(order.brief), state:'blocked',
+        code:'NEWS_READER_GUIDE_INVALID', siteStage:'reader_quality', cost:{ currency:'CNY', state:'settled', actualMinor:0, receiptRef:'site-test' } }) };
+    } });
+    const config = { mode:'real', clock:() => now, journal:createJournal(), dbPath:join(directory, 'bot.sqlite'), readNewsOrder:site.readOrder };
+    let core = createBotCore(config);
+    t.after(() => { core.close(); rmSync(directory, { recursive:true, force:true }); });
+    const { mandateId, taskId:initialTaskId } = core.createQuickTask({ objective, requestId:'guide-public-recovery', timeZone:'Asia/Shanghai' }, owner);
+    const { fingerprint } = site.describe(mandateId, true);
+    const bind = revision => core.configureNewsSite(mandateId, { origin, expectedRevision:revision, idempotencyKey:`recovery-bind-${revision}` },
+      { origin, fingerprint, reviewLimitMinor:0 }, owner);
+    bind(1);
+    now += 20 * 3600000;
+    const { id:taskId } = core.runToday(mandateId, { idempotencyKey:'recover-current-daily' }, owner);
+    const linked = scenario === 'linked edition restarts';
+    const fresh = scenario === 'fresh issue uses guided review';
+    const prerequisiteIssue = 'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED';
+    const needsEvidence = { ...approvedReaderReview, prerequisites:'unknown', prerequisiteEvidence:[] };
+    const { points, ...section } = copy.sections[0];
+    const originalCopy = { ...copy, readerGuide };
+    const automaticRevision = linked ? { ...originalCopy, title:'中断任务从保存的位置继续' } : originalCopy;
+    const properRevision = { ...automaticRevision, intro:'任务重新连接后，值班人员可以检查是否沿用了保存的游标。' };
+    let leaseInterrupted = false;
+    const releaseBody = '# Changes\n- ' + excerpt;
+    const readVerified = ({ facts }) => facts.map(source => ({ ...source, releaseBody, releaseBodyHash:hashText(releaseBody) }));
+    const makeWork = upgraded => {
+      const endpoint = 'https://model.example.test/v1';
+      const meter = createMeter({ core, dataDir:directory, mode:'real', endpoint,
+        pricing:{ currency:'CNY', reference:'source-recovery-test', inputPerMillion:1, cacheHitPerMillion:1, outputPerMillion:1 },
+        async fetchImpl(_url, { body }) {
+          const { messages } = JSON.parse(body);
+          const input = JSON.parse(messages[1].content);
+          const phase = input.sources[0].quotes ? 'writer' : input.editorialNotes ? upgraded ? 'recovery' : 'repair' : 'initial';
+          const value = phase === 'writer' ? { ...originalCopy, sections:[{ ...section, pointChoice:1 }] } : {
+            ...(phase === 'recovery' ? properRevision : phase === 'repair' ? automaticRevision : originalCopy),
+            readerReview:(phase === 'recovery' && scenario !== 'unchanged edition still holds' || fresh) ? approvedReaderReview : needsEvidence,
+          };
+          outgoing.push({ phase, input });
+          return Response.json({ id:`fixture-reader-recovery-${outgoing.length}`, model:TEXT_PRIMARY_MODEL.officialModelId,
+            choices:[{ finish_reason:'stop', message:{ role:'assistant', content:JSON.stringify(value) } }],
+            usage:{ prompt_tokens:8, completion_tokens:5, total_tokens:13 } });
+        } });
+      const model = new ModelDispatcher({ apiKey:'fixture-test-key', baseUrl:endpoint, fetchImpl(url, options, dispatch) {
+        transports.push(hash([url, hashText(options.body)]));
+        return meter.fetch(url, options, dispatch);
+      } });
+      async function prepareFor(prepare, input) {
+        const prepared = await prepare({ completeTask:request => model.prepareTask(request) }, input);
+        return { endpoint:model.chatEndpoint, wireSha256:prepared.wireSha256, execute:prepared.execute };
+      }
+      const native = { mode:'real', resolveClaims:async () => [fact], readNewsWriterSources:readVerified, readNewsCopyReviewSources:readVerified,
+        prepareNewsNotes:input => prepareFor(requestNewsNotes, input),
+        reviewNewsNotes:input => requestNewsCopyReview(model, input),
+        ...(upgraded ? { async prepareNewsCopyReview(input) {
+          assert.equal(input.readerEvidenceRepair, true);
+          assert.equal(input.ownerPrerequisiteRecovery, fresh ? undefined : true);
+          const result = await prepareFor(requestNewsCopyReview, input);
+          return { ...result, async execute() {
+            const request = core.getTask(taskId, owner).steps[0].output.newsGuidedCopyRequests[fresh ? 'initial' : 'recovery'];
+            assert.equal(request.requestKey, hash([core.getTask(taskId, owner).steps[0].id, result.endpoint, result.wireSha256]));
+            const copyReview = await result.execute();
+            if (scenario === 'calendar rolls before signing') now += 50;
+            if (linked && !leaseInterrupted) {
+              leaseInterrupted = true;
+              fail(409, 'STALE_LEASE', 'Fixture restart after settling the exact recovery request.');
+            }
+            return copyReview;
+          } };
+        } } : {}),
+      };
+      const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, newsSite:site,
+        perRequestMetering:true, native, readNewsFacts:async () => [fact] });
+      return () => {
+        const step = core.claim({ taskId, leaseMs:100 }, worker);
+        assert.ok(step);
+        return meter.run(step, worker, () => runBotStep(core, operations, step, worker));
+      };
+    };
+    const first = await makeWork(fresh)();
+    if (fresh) {
+      assert.equal(first.output.newsReaderEvidenceVersion, 1);
+      assert.ok(first.output.newsGuidedCopyRequests.initial);
+      assert.equal(first.output.code, 'NEWS_SITE_REVIEW_BLOCKED');
+      assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial']);
+      return;
+    }
+    assert.equal(first.output.code, 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+    assert.deepEqual(first.output.editorialIssues, [prerequisiteIssue]);
+    assert.equal(first.output.newsReaderEvidenceVersion, undefined);
+    assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial', 'repair']);
+    assert.equal(core.claim({ taskId }, worker), null, 'the worker cannot authorize its own additional review');
+    const original = first.output.newsBrief;
+    const beforeEdition = first.output.reviewedNewsEdition ?? original;
+    assert.equal(Boolean(first.output.reviewedNewsEdition), linked);
+    assert.equal(first.output.newsEditorialRepair.revisedDigest, beforeEdition.digest);
+    if (['prior calendar day stays held', 'superseded edition stays held'].includes(scenario)) {
+      now = start + 38 * 3600000 + 100;
+      assert.ok(now < core.getTask(taskId, owner).deadlineAt, 'the calendar check is stronger than the old scheduling deadline');
+      if (scenario === 'superseded edition stays held') {
+        assert.notEqual(core.runToday(mandateId, { idempotencyKey:'recover-newer-day' }, owner).id, taskId);
+      }
+    }
+    if (scenario === 'calendar rolls before signing') now = start + 38 * 3600000 - 25;
+    if (scenario === 'unknown budget stays fenced') {
+      const initial = core.claim({ taskId:initialTaskId }, worker);
+      const cost = core.reserveCost({ id:initial.id, epoch:initial.epoch, requestKey:'unresolved-earlier-funds',
+        currency:'CNY', reservedMinor:5, provider:'isolated-model' }, worker);
+      assert.equal(core.markCostDispatched({ id:initial.id, epoch:initial.epoch, costId:cost.id }, worker).execute, true);
+      core.settleCost({ costId:cost.id, status:'unknown' }, worker);
+      core.report({ id:initial.id, epoch:initial.epoch, status:'failed' }, worker);
+      assert.equal(core.getBudget(mandateId, owner).unknownMinor, 5);
+    }
+    const accepted = core.getTask(taskId, owner);
+    assert.equal(site.readOrder(mandateId, taskId), null);
+    if (scenario === 'signed order stays frozen') {
+      await site.submit({ mandate:core.getMandate(mandateId, owner), task:accepted, brief:original, availableMinor:0, assertAuthorized() {} });
+    }
+    const resume = task => core.controlTask(taskId, { action:'resume', expectedRevision:task.revision, idempotencyKey:`continue-${task.revision}` }, owner);
+    const queued = resume(accepted);
+    assert.deepEqual(resume(accepted), queued, 'ordinary owner continue is idempotent');
+    if (['prior calendar day stays held', 'superseded edition stays held', 'unknown budget stays fenced'].includes(scenario)) {
+      assert.equal(queued.steps[0].output.newsPrerequisiteRecovery, undefined);
+      assert.equal((await makeWork(true)()).output.code, 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+      assert.equal(outgoing.length, 3);
+      assert.equal(posts.length, 0);
+      return;
+    }
+    if (scenario === 'signed order stays frozen') {
+      assert.equal(queued.steps[0].output.newsPrerequisiteRecovery, undefined);
+      await makeWork(true)();
+      assert.deepEqual(posts, [posts[0], posts[0]]);
+      assert.equal(outgoing.length, 3);
+      return;
+    }
+    assert.equal(queued.steps[0].output.newsPrerequisiteRecovery.inputDigest, beforeEdition.digest);
+    assert.equal(queued.steps[0].output.newsPrerequisiteRecovery.originalDigest, original.digest);
+    if (scenario === 'website authority changes') {
+      bind(2);
+      assert.equal((await makeWork(true)()).output.code, 'NEWS_EDITORIAL_WRITER_SCOPE_CHANGED');
+      assert.equal(outgoing.length, 3);
+      assert.equal(posts.length, 0);
+      return;
+    }
+    if (linked) {
+      await assert.rejects(makeWork(true)(), { code:'STALE_LEASE' });
+      assert.equal(outgoing.length, 4);
+      now += 101;
+      core.close();
+      core = createBotCore(config);
+    }
+    const result = await makeWork(true)();
+    assert.equal(result.output.newsBrief.digest, original.digest);
+    assert.equal(outgoing.at(-1).input.title, beforeEdition.title);
+    assert.deepEqual(outgoing.at(-1).input.editorialNotes, [prerequisiteIssue]);
+    assert.deepEqual(outgoing.map(row => row.phase), ['writer', 'initial', 'repair', 'recovery']);
+    assert.equal(core.listCosts(owner, mandateId).length, 4);
+    assert.ok(core.listCosts(owner, mandateId).every(cost => cost.state === 'settled'));
+    if (linked) assert.equal(transports.at(-1), transports.at(-2));
+    if (scenario === 'calendar rolls before signing') {
+      assert.equal(result.output.code, 'NEWS_SITE_SCOPE_CHANGED');
+      assert.ok(result.output.newsPrerequisiteRecovery.revisedDigest);
+      assert.equal(site.readOrder(mandateId, taskId), null);
+      assert.equal(posts.length, 0);
+      return;
+    }
+    if (scenario === 'unchanged edition still holds') {
+      assert.equal(result.output.code, 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+      assert.equal(posts.length, 0);
+      const afterFailure = core.getTask(taskId, owner);
+      resume(afterFailure);
+      assert.equal((await makeWork(true)()).output.code, 'NEWS_EDITORIAL_QUALITY_REQUIRED');
+      assert.equal(outgoing.length, 4);
+      return;
+    }
+    assert.equal(result.output.code, 'NEWS_SITE_REVIEW_BLOCKED', 'the independent website review still determines the final outcome');
+    assert.equal(posts.length, 1);
+    const order = site.readOrder(mandateId, taskId);
+    assert.equal(order.brief.originalDigest, original.digest);
+    assert.equal(order.brief.digest, result.output.newsPrerequisiteRecovery.revisedDigest);
+    assert.deepEqual(order.brief.sections[0].evidence, [excerpt]);
+  });
+}
 
 for (const scenario of ['signs once', 'holds once without signing', 'declines a changed release body']) {
   test(`editorial repair resumes after a source outage and ${scenario}`, async t => {

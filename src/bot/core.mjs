@@ -19,6 +19,7 @@ export { CHANNEL_IDS, decideOpportunity } from './core-plans.mjs';
 const READ_ROLES = ['owner', 'worker', 'reviewer', 'connector', 'reader', 'system'];
 const TASK_WRITERS = ['owner', 'system'];
 const WORK_ROLES = ['worker', 'reviewer', 'connector', 'system'];
+const PREREQUISITE_ISSUE = 'PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED';
 const STEP_ROLES = {
   discover: ['worker', 'system'],
   research: ['worker', 'system'],
@@ -910,10 +911,47 @@ export function createBotCore({
     if (mode !== 'real' || step.kind !== 'discover' ||
         !parse(task.commitments).some(goal => goal.id === NEWS_BRIEF_GOAL && goal.outcome === 'result') ||
         !effects.contentCostAuthorized(step, task, mandate) ||
-        input.requirePublicSite === true && !isPublicNewsDiscovery(step, task, mandate)) {
+        input.requirePublicSite === true && !isPublicNewsDiscovery(step, task, mandate) ||
+        input.requireCurrentUnsignedIssue === true && !currentUnsignedNewsIssue(task, mandate, at)) {
       fail(403, 'NEWS_SITE_SCOPE_CHANGED', '事实核验须由当前授权的每日资讯执行者发起。');
     }
     return { mandate: mandateView(mandate), task: taskView(task) };
+  }
+
+  function currentUnsignedNewsIssue(task, mandate, at) {
+    const occurrence = /^schedule:(\d+)$/u.exec(task.trigger_key);
+    if (mode !== 'real' || typeof readNewsOrder !== 'function' || !occurrence ||
+        !effects.contentCostAuthorized({ kind:'discover' }, task, mandate)) return false;
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone:parse(mandate.config).timeZone, year:'numeric', month:'2-digit', day:'2-digit' });
+    const time = Number(occurrence[1]);
+    return day.format(time) === day.format(at) && !readNewsOrder(mandate.id, task.id) && !readNewsPublication?.(mandate.id, task.id) &&
+      !get("SELECT id FROM tasks WHERE scope = ? AND mandate_id = ? AND trigger_key LIKE 'schedule:%' AND CAST(substr(trigger_key, 10) AS INTEGER) > ? LIMIT 1",
+        task.scope, mandate.id, time);
+  }
+
+  function pendingPrerequisiteRecovery(task, mandate, at) {
+    if (task.state !== 'waiting_input' || !currentUnsignedNewsIssue(task, mandate, at)) return undefined;
+    const step = get("SELECT * FROM steps WHERE task_id = ? AND kind = 'discover' AND state = 'waiting_input'", task.id);
+    const output = parse(step?.output ?? '{}');
+    const original = output.newsBrief;
+    const edition = output.reviewedNewsEdition ?? original;
+    const reviewed = output.newsReaderReview;
+    const onlyPrerequisite = issues => Array.isArray(issues) && issues.length === 1 && issues[0] === PREREQUISITE_ISSUE;
+    const { trustScope:{ newsSite:grant }, objective } = parse(mandate.config);
+    if (output.code !== 'NEWS_EDITORIAL_QUALITY_REQUIRED' || output.newsWriterQuoteVersion !== 1 ||
+        output.newsQuoteContext !== 'complete' || output.newsPrerequisiteRecovery !== undefined || output.newsPublication !== undefined ||
+        output.publicationEdition !== undefined || !/^[a-f0-9]{64}$/u.test(output.newsWriterQuoteRequest?.sourceIdentity ?? '') || !grant ||
+        output.newsWriterQuoteScope !== hash([mandate.id, mandate.version, objective,
+          task.id, task.mandate_version, task.title, task.trigger_key, grant]) ||
+        !isPublicNewsBrief(original) || !isPublicNewsBrief(edition) ||
+        (edition !== original && edition.originalDigest !== original.digest) ||
+        output.newsEditorialRepair?.revisedDigest !== edition.digest || reviewed?.digest !== edition.digest ||
+        !onlyPrerequisite(reviewed.issues) || !onlyPrerequisite(output.editorialIssues)) return undefined;
+    const budget = effects.budgetView(mandate, at);
+    if (budget.currencyConflict || budget.unknownMinor || budget.availableMinor <= 0 ||
+        get(`SELECT id FROM costs WHERE task_id = ? AND (state NOT IN ('settled','released') OR
+          (state = 'released' AND json_extract(data, '$.dispatchedAt') IS NOT NULL)) LIMIT 1`, task.id)) return undefined;
+    return { stepId:step.id, inputDigest:edition.digest, originalDigest:original.digest, mandateRevision:mandate.version };
   }
 
   function capable(row, at) {
@@ -1130,7 +1168,7 @@ export function createBotCore({
       const mandate = mandateRow(task.mandate_id, ctx, true);
       assertRevision(task, input);
       const at = now();
-      let action, continuation;
+      let action, continuation, newsPrerequisiteRecovery;
       if (input.action === DRAFT_CONTINUATION_ACTION) {
         assertOperational();
         assertActive(mandate);
@@ -1151,6 +1189,7 @@ export function createBotCore({
           fail(409, 'OWNER_HANDOFF_REQUIRED', 'Complete the exact owner handoff before advancing this task.');
         }
         assertNoPendingRevocation(ctx);
+        newsPrerequisiteRecovery = pendingPrerequisiteRecovery(task, mandate, at);
         action = 'resume';
       } else if (input.action === 'pause' || input.action === 'cancel') {
         if (CHANNEL_RESULT.includes(task.state) && task.state !== 'partial') fail(409, 'INVALID_TASK_TRANSITION', 'This task cannot accept this control.');
@@ -1159,7 +1198,9 @@ export function createBotCore({
         fail(422, 'INVALID_TASK_CONTROL', 'Use pause, resume, or cancel.');
       }
       const journalKey = `task-control:${hash([ctx.scope, task.id, input.idempotencyKey])}`;
-      const data = { taskId: task.id, action, ...(continuation ? { continuation } : {}), controlVersion: task.version + 1, authorizedBy: ctx.actorId, requestHash: hash(input) };
+      const data = { taskId: task.id, action, ...(continuation ? { continuation } : {}),
+        ...(newsPrerequisiteRecovery ? { newsPrerequisiteRecovery } : {}),
+        controlVersion: task.version + 1, authorizedBy: ctx.actorId, requestHash: hash(input) };
       try {
         const entry = durable(ctx, journalKey, 'task_control', data, at);
         rememberReplayEntry(entry);
@@ -1168,16 +1209,25 @@ export function createBotCore({
         run('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)', `pending_control:${journalKey}`,
           json({ scope: ctx.scope, key: journalKey, data, at }));
       }
-      applyTaskControl(task, action, ctx, at, continuation);
+      applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery);
       return taskView(taskRow(id, ctx), true);
     }));
   }
 
-  function applyTaskControl(task, action, ctx, at, continuation) {
+  function applyTaskControl(task, action, ctx, at, continuation, newsPrerequisiteRecovery) {
     if (action === DRAFT_CONTINUATION_ACTION) return applyDraftContinuation(task, continuation, ctx, at);
     if (action !== 'resume') {
       cancelLeases(task, ctx, at, action === 'pause' ? 'paused' : 'cancelled');
       return;
+    }
+    if (newsPrerequisiteRecovery) {
+      const step = rowStep(newsPrerequisiteRecovery.stepId, ctx);
+      const output = parse(step.output ?? '{}');
+      if (step.task_id === task.id && step.state === 'waiting_input' && output.newsPrerequisiteRecovery === undefined &&
+          output.newsBrief?.digest === newsPrerequisiteRecovery.originalDigest &&
+          (output.reviewedNewsEdition ?? output.newsBrief)?.digest === newsPrerequisiteRecovery.inputDigest) {
+        run('UPDATE steps SET output = ? WHERE id = ?', json({ ...output, newsPrerequisiteRecovery }), step.id);
+      }
     }
     run("UPDATE steps SET state = 'queued', due_at = ? WHERE task_id = ? AND state IN ('paused', 'waiting_input')", at, task.id);
     setTaskState(task, 'queued');
@@ -1503,7 +1553,8 @@ export function createBotCore({
         }
         if (entry.kind === 'mandate') insertMandate(entry.data.row);
         else if (entry.kind === 'task') insertTask(entry.data.row, entry.data.step);
-        else if (entry.kind === 'task_control') applyTaskControl(taskRow(entry.data.taskId, ctx), entry.data.action, ctx, entry.at, entry.data.continuation);
+        else if (entry.kind === 'task_control') applyTaskControl(taskRow(entry.data.taskId, ctx), entry.data.action, ctx, entry.at,
+          entry.data.continuation, entry.data.newsPrerequisiteRecovery);
         else effects.restoreEffectEntry(ctx, entry);
         rememberReplayEntry(entry);
         exported += 1;
