@@ -33,6 +33,16 @@ const PUBLIC_CHOICE_WRITER_REQUIREMENTS = [
 ].join('');
 const PUBLIC_REVIEW_JSON = PUBLIC_COPY_JSON.slice(0, -1) + ',readerReview:{situation,decision,prerequisites,prerequisiteEvidence:[{evidenceIndex,quote}]}}';
 const PUBLIC_READER_REVIEW = '对你返回的成稿独立填写 readerReview。situation 检查开头的岗位、具体任务及待作决定。decision 检查完成图中核验所得的可观察结果能否直接回答标题和导语的问题。prerequisites 检查行动所需的权限、设备或配置是否已写明，并得到相应官方材料支持。每项只填 pass、fail 或 unknown。前置条件通过时在 prerequisiteEvidence 逐项给至多三条原文短引句，每条 6–240 字符，evidenceIndex 指对应来源，quote 从它的 releaseBody 或已核对 PR 中原样摘录。若该核验只需本期版本，给出支持核验动作的原句。未通过时可以给空数组。缺少资料时收窄行动或标 unknown，不能用旁支功能的说明代替所问行为的回执。';
+const PUBLIC_READER_EVIDENCE_REPAIR = [
+  '对返回的成稿独立填写 readerReview。situation 核对读者岗位、任务和决定。decision 核对观察结果能否回答标题和导语。prerequisites 按以下两类前提分别核对。每项只填 pass、fail 或 unknown。',
+  '本次证据核对分开处理两类前提。产品一侧的适用版本、模式、设置、阈值及可观察行为，要由所选官方条目或该条目关联的已核同仓 PR 支持。',
+  '读者一侧的实际安装版本、访问权限、可见的记录、测试环境和预先约定的期望值，是开始核对前由读者或维护者确认的条件。把它们明确写成条件，不当作官方确认的本地事实，也不要求发行说明证明这份具体记录存在。条件缺失时写待核实并说明找谁核对。',
+  '先确定标题和导语要核对的对象，所有步骤和最后的观察结果都用同一对象。工单指定的模型、交接单对应的环境、已知的调用或记录，要直接核查该对象，不能换成另一个测试 ID 或用旁支功能证明。确需测试样例时，标题、导语、每个步骤和结果必须从一开始就围绕同一已明确的样例。',
+  '前置条件通过时在 prerequisiteEvidence 给出一至三条逐字引语，每条 6–240 字符。只核对本期确证的可观察行为时，可在 quote 中原样使用支持该动作的完整 points[0]，不必重新截取或改写短引。evidenceIndex 对应这个来源。如需额外产品前提，引语只能来自同一条所选发行说明或它关联的已核 PR。不要把本地条件或读者计划填写为原文。前置条件未通过时可以给空数组。',
+  '标题和正文沿用公开命名规则，使用自然的产品用途和准确版本，完整仓库路径留在出处。避免把中文通用名称与品牌、斜杠仓库名或包名后缀拼接。若读者只需查看配置或记录，把动作写为查看。',
+  '独立评估修订后的稿件。官方证据不支持所需产品前提时，收窄核对动作，仍不确定则填 unknown 或 fail；只有相应检查确实成立才能填 pass。保留可观测的通过条件和失败时的处理，等待对真实结果的核验。',
+].join('');
+const OWNER_PREREQUISITE_RECOVERY = '本次是对原未签稿的单次前置条件复核。保留原稿的核验对象和已冻结证据，只修订前置条件、检查步骤和判断所需的表述；其他审校条件仍须逐项成立。';
 const READER_REVIEW_ISSUES = {
   situation:'PUBLIC_NEWS_READER_SITUATION_UNCLEAR',
   decision:'PUBLIC_NEWS_READER_DECISION_MISMATCH',
@@ -573,10 +583,17 @@ function readNewsReleaseBodies(facts, now, fetchImpl) {
   }));
 }
 
-export function requestNewsCopyReview(model, { objective, brief, facts, editorialNotes, legacyReaderReview = false, readOriginalCopy }) {
+export function requestNewsCopyReview(model, { objective, brief, facts, editorialNotes, legacyReaderReview = false, readOriginalCopy,
+  readerEvidenceRepair = false, ownerPrerequisiteRecovery = false }) {
   if (typeof model?.completeTask !== 'function') throw new Error('News copy review requires a configured editorial model.');
   const originals = reviewFacts(brief, facts);
   const selectedQuotes = originals.some(fact => fact.readerReleaseBody !== undefined);
+  const repairReaderEvidence = readerEvidenceRepair === true;
+  const ownerRecovery = ownerPrerequisiteRecovery === true;
+  if ((ownerRecovery && !repairReaderEvidence) || repairReaderEvidence &&
+      (!selectedQuotes || brief.schema !== PUBLIC_SCHEMA || legacyReaderReview || readOriginalCopy !== undefined)) {
+    fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'Reader evidence review requires a current public draft with its frozen selected release items.');
+  }
   const sources = originals.map((fact, i) => {
     if (typeof fact.releaseBody !== 'string' || !fact.releaseBody.trim() || hashText(fact.releaseBody) !== fact.releaseBodyHash) {
       fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'The complete release used for review must match its readback.');
@@ -604,7 +621,8 @@ export function requestNewsCopyReview(model, { objective, brief, facts, editoria
         '. Write natural, specific Chinese. Include the original sections in the supplied order. Copy each claimId and its points array verbatim in the same order; these quotes and their counts are frozen. Use complete release context to interpret the quoted changes. Cover only those changes. No new evidence, charts, URLs, Markdown, review comments or fields outside the response schema.',
       '标题 4–120 字符，导语 12–750 字符，每个小标题 3–120 字符，每段正文 35–3000 字符。',
       brief.schema === PRIVATE_SCHEMA ? PRIVATE_COPY_REQUIREMENTS : legacyReaderReview ? PUBLIC_READER_REQUIREMENTS :
-        PUBLIC_READER_DECISION_REQUIREMENTS + '\n' + PUBLIC_READER_REVIEW,
+        PUBLIC_READER_DECISION_REQUIREMENTS + '\n' + (repairReaderEvidence ? PUBLIC_READER_EVIDENCE_REPAIR : PUBLIC_READER_REVIEW),
+      ...(ownerRecovery ? [OWNER_PREREQUISITE_RECOVERY] : []),
     ].join('\n') },
     { role: 'user', content: JSON.stringify({ objective, title: brief.title, intro: brief.intro, sources, editorialNotes,
       ...(readerGuide ? { readerGuide } : {}) }) },

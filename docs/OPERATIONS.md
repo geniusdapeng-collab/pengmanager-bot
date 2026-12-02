@@ -167,6 +167,8 @@ JSON Feed 的同源条目可参与事实审核。需要接受单独的官方文�
 
 新的正式定时公开稿在首笔写稿费用前回读已核准的完整官方发行说明，从可逐字核验的条目中生成带编号的引文。写稿选择一个对应条目，宿主把它还原为原文并交给后续校对。已核摘录中没有合格条目时，本期会停在 `NEWS_EDITORIAL_SOURCE_QUOTE_CONTEXT_REQUIRED`。重启后沿用已固定的请求，信源或请求发生变化时以 `NEWS_EDITORIAL_WRITER_SCOPE_CHANGED` 停下来核对。正式发布仍需要独立审核和匿名网页回执。〔A〕 [初稿和信源](../src/bot/news-brief.mjs) · [请求恢复与提交](../src/bot/operations.mjs)
 
+校对应区分官方材料能证明的产品前提和读者为试验准备的记录。操作步骤应始终使用同一个目标。若当天未投稿的定时公开稿完成常规返修后仅剩 `PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED`，可在原任务详情点「继续」。服务核对原授权、任务、选中的引文及已结费用，在原预算内安排一次针对前置条件的复核。此复核通过后仍交官网独立审核，已有签单按签发时的原文回读。〔A〕 [任务控制](../src/bot/core.mjs) · [前置条件审核](../src/bot/news-brief.mjs)
+
 签发一条窄范围、短期限的正式官网委托。通过 `POST /api/bot/v1/tasks` 提交 `mandateId`、`title`、`claimIds`，也可以从 `/events` 登记实际线索、已审核 Claim 与稳定 `externalId`。任务回读展示原生 Job、28 行处置、审核和回执。
 
 如果交付目标含正式 GEO 观测，将对应公开阵地的 `outcome="observation"` 列为必须成果，并在 `trustScope.geo` 写清楚 `provider`、固定 `queryIds`、题集版本 `questionRevision` 和按分计的 `reserveMinorPerRound`。在本文示例费率下，按一个问题、一次独立搜索和一个原生回答的完整上下文及输出上界，同一阵地单轮最低预留 526 分。多题按逐题上界相加。应用以配置和当前原生路由报价重新核验，要求委托到期时间晚于实际公开后的第 7 天。

@@ -708,6 +708,12 @@ export function createNativeBotAdapter({ app, mode = 'real', loadIllustration, a
     ...(preparedWriter ? { readNewsWriterSources, async prepareNewsNotes(input) {
       const prepared = await requestNewsNotes({ completeTask: request => writer.prepareTask(request) }, input);
       return { endpoint: writer.chatEndpoint, wireSha256: prepared.wireSha256, execute: prepared.execute };
+    }, async prepareNewsCopyReview(input) {
+      if (input?.readerEvidenceRepair !== true) {
+        fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', 'Only guided reader evidence review uses this prepared request.');
+      }
+      const prepared = await requestNewsCopyReview({ completeTask: request => writer.prepareTask(request) }, input);
+      return { endpoint: writer.chatEndpoint, wireSha256: prepared.wireSha256, execute: prepared.execute };
     } } : {}),
     readNewsCopyReviewSources,
     reviewNewsNotes: input => requestNewsCopyReview(director.model?.deepSeek, input),

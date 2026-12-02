@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hashText } from '../src/domain/hash.mjs';
-import { buildNewsBrief, readNewsCopyReviewSources, requestNewsCopyReview, websiteEditionFor } from '../src/bot/news-brief.mjs';
+import { buildNewsBrief, publicNewsReaderReviewIssues, publicNewsSelectedQuoteFacts, readNewsCopyReviewSources, requestNewsCopyReview,
+  websiteEditionFor } from '../src/bot/news-brief.mjs';
 import { createNativeBotAdapter } from '../src/bot/operations-native.mjs';
 import { createBotCore } from '../src/bot/core.mjs';
 import { createBotOperations, runBotStep } from '../src/bot/operations.mjs';
@@ -141,4 +142,87 @@ test('full texts and quoted points stay paired even when the claim store returns
   const facts = await readNewsCopyReviewSources({ brief, facts: [b.fact, a.fact],
     fetchImpl: async url => Response.json(url.endsWith('/deepagents%3D%3D2.0') ? b.release : a.release) });
   assert.deepEqual(facts.map(f => f.claimId), brief.sources.map(s => s.claimId));
+});
+
+function selectedReaderEvidence(quote) {
+  const { fact, copy } = issue();
+  const releaseBody = '# Changes\n- ' + quote;
+  const source = { ...fact, releaseBody, releaseBodyHash:hashText(releaseBody),
+    reviewedSource:{ ...fact.reviewedSource, excerpt:releaseBody, sha256:hashText(releaseBody) } };
+  const notes = { ...copy, sections:[{ ...copy.sections[0], points:[quote] }] };
+  const facts = publicNewsSelectedQuoteFacts([source], [quote]);
+  return { source, facts, notes, brief:buildNewsBrief({ facts, now, copy:notes }) };
+}
+
+test('guided native review freezes the scoped prompt before dispatch, and the owner repair uses a distinct wire', async () => {
+  const quote = 'Show the configured window size in the settings view.';
+  const { brief, facts, notes } = selectedReaderEvidence(quote);
+  const received = [];
+  let endpointReads = 0, dispatches = 0;
+  const result = { value:{ ...notes, readerReview:{ situation:'pass', decision:'pass', prerequisites:'pass',
+    prerequisiteEvidence:[{ evidenceIndex:0, quote }] } } };
+  const model = {
+    get chatEndpoint() { endpointReads++; return 'https://model.example.test/v1/chat/completions'; },
+    completeTask:assert.fail,
+    prepareTask(request) {
+      const [system,user] = request.messages;
+      received.push({ system:system.content, user:JSON.parse(user.content) });
+      assert.equal(request.scene, 'content.repair.copyedit');
+      assert.match(system.content, /产品一侧的适用版本.*读者一侧的实际安装版本/su);
+      assert.doesNotMatch(system.content, /prerequisites 检查行动所需的权限、设备或配置是否已写明，并得到相应官方材料支持/u);
+      assert.match(system.content, /不能换成另一个测试 ID/u);
+      assert.match(system.content, /原样使用支持该动作的完整 points\[0\]/u);
+      assert.match(system.content, /官方证据不支持所需产品前提.+unknown 或 fail/su);
+      assert.match(system.content, /斜杠仓库名或包名后缀拼接/u);
+      return { wireSha256:hashText(JSON.stringify(request)), execute() { dispatches++; return result; } };
+    },
+  };
+  const native = createNativeBotAdapter({ mode:'real', app:{ contentDirector:{ model:{ deepSeek:model } }, store:{},
+    editorial:{ publicOrigin:'https://review.test' } } });
+  assert.equal(endpointReads, 0);
+  const input = { objective:'按同一交接单核对设置显示值', brief, facts, readerEvidenceRepair:true };
+  const first = await native.prepareNewsCopyReview(input);
+  const editorialNotes = ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED'];
+  const repair = await native.prepareNewsCopyReview({ ...input, editorialNotes });
+  const owner = await native.prepareNewsCopyReview({ ...input, editorialNotes, ownerPrerequisiteRecovery:true });
+  assert.equal(endpointReads, 3);
+  assert.equal(dispatches, 0);
+  assert.equal(first.endpoint, 'https://model.example.test/v1/chat/completions');
+  assert.equal(received[0].user.editorialNotes, undefined);
+  assert.deepEqual(received[1].user.editorialNotes, editorialNotes);
+  assert.deepEqual(received[2].user, received[1].user);
+  assert.deepEqual(received[2].user.sources[0].points, [quote]);
+  assert.equal(received[2].user.sources[0].releaseBody, quote);
+  assert.doesNotMatch(received[1].system, /原未签稿的单次前置条件复核/u);
+  assert.match(received[2].system, /原未签稿的单次前置条件复核/u);
+  assert.notEqual(owner.wireSha256, repair.wireSha256);
+  assert.equal(await owner.execute(), result);
+  assert.equal(dispatches, 1);
+  await assert.rejects(native.prepareNewsCopyReview({ objective:input.objective, brief, facts }),
+    { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+});
+
+test('guided review retains frozen scope and independently requires exact source text and a passing verdict', () => {
+  const quote = 'Use the details view to inspect the same recorded tool call.';
+  const { source, facts, brief } = selectedReaderEvidence(quote);
+  const input = { objective:'核对同一次工具调用', brief, facts };
+  const snapshot = { completeTask(request) { return JSON.stringify(request); } };
+  const before = requestNewsCopyReview(snapshot, input);
+  assert.equal(requestNewsCopyReview(snapshot, { ...input, readerEvidenceRepair:false, ownerPrerequisiteRecovery:false }), before);
+  assert.doesNotMatch(before, /另一个测试 ID/u);
+  for (const patch of [
+    { facts:[source], readerEvidenceRepair:true },
+    { facts:[{ ...facts[0], readerReleaseBody:'Use another release item here.' }], readerEvidenceRepair:true },
+    { readerEvidenceRepair:true, legacyReaderReview:true },
+    { readerEvidenceRepair:true, readOriginalCopy:assert.fail },
+    { ownerPrerequisiteRecovery:true },
+  ]) assert.throws(() => requestNewsCopyReview({ completeTask:assert.fail }, { ...input, ...patch }),
+    { code:'NEWS_COPY_REVIEW_SOURCE_CHANGED' });
+  const verdict = (prerequisites, evidence) => ({ situation:'pass', decision:'pass', prerequisites,
+    prerequisiteEvidence:[{ evidenceIndex:0, quote:evidence }] });
+  assert.deepEqual(publicNewsReaderReviewIssues(verdict('pass', quote), facts), []);
+  for (const review of [verdict('unknown', quote), verdict('pass', quote.replace('tool call', 'billing task')),
+    verdict('pass', 'The reader has permission to open the local test record.')]) {
+    assert.deepEqual(publicNewsReaderReviewIssues(review, facts), ['PUBLIC_NEWS_READER_PREREQUISITES_UNVERIFIED']);
+  }
 });
