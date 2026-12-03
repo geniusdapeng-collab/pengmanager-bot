@@ -13,7 +13,10 @@ const PROJECTS = [
   'openai/codex', 'openai/openai-agents-python', 'open-webui/open-webui', 'pydantic/pydantic-ai',
 ];
 const TAG = /^[A-Za-z0-9][A-Za-z0-9._+=-]{0,95}$/u;
+const ATTRIBUTED_PULL_SYNTAX_VERSION = 2;
+const ATTRIBUTED_RELATIVE_PULL = /^ {0,3}(?:[-*+]|\d+[.)])[ \t]+\S.*[ \t]\(#([1-9]\d{0,8})\)[ \t]+by @[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?[ \t]*$/u;
 const publicNewsTask = task => task.requiredOutcomes?.some(outcome => outcome.outcome === 'public');
+const selectionKey = (mandate, task) => digest(JSON.stringify([mandate.id, task.id]));
 const PUBLIC_RECEIPT_OPEN = new Set(['NEWS_SITE_RECEIPT_PENDING', 'NEWS_SITE_GRANT_REQUIRED', 'NEWS_SITE_READBACK_PENDING',
   'NEWS_SITE_COST_RECEIPT_REQUIRED', 'NEWS_SITE_RECEIPT_MISMATCH']);
 
@@ -153,7 +156,7 @@ export function deliveredNewsUrls(core, ctx, mandate, task, now) {
   return urls;
 }
 
-function releasePullNumbers(fact) {
+function releasePullNumbers(fact, attributedPulls) {
   const numbers = new Set();
   const prefix = 'https://github.com/' + fact.project + '/pull/';
   for (const line of fact.reviewedSource.excerpt.split('\n')) {
@@ -164,16 +167,17 @@ function releasePullNumbers(fact) {
       if (numbers.size === 2) break;
     }
     if (numbers.size === 2) break;
-    const relative = /\(#([1-9]\d{0,8})\)\s*$/u.exec(line)?.[1];
+    const relative = /\(#([1-9]\d{0,8})\)\s*$/u.exec(line)?.[1] ??
+      (attributedPulls ? ATTRIBUTED_RELATIVE_PULL.exec(line)?.[1] : undefined);
     if (relative) numbers.add(Number(relative));
     if (numbers.size === 2) break;
   }
   return [...numbers];
 }
 
-async function mergedReleaseDetails(fact, fetchImpl) {
+async function mergedReleaseDetails(fact, fetchImpl, attributedPulls) {
   if (!PROJECTS.includes(fact.project)) return [];
-  const details = await Promise.all(releasePullNumbers(fact).map(async number => {
+  const details = await Promise.all(releasePullNumbers(fact, attributedPulls).map(async number => {
     const endpoint = 'https://api.github.com/repos/' + fact.project + '/pulls/' + number;
     const url = 'https://github.com/' + fact.project + '/pull/' + number;
     try {
@@ -238,8 +242,8 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     return read;
   }
 
-  async function select(task, mandate, projects, at, { allowAlternatives, requirePublicReleaseQuote }) {
-    const key = digest(JSON.stringify([mandate.id, task.id]));
+  async function select(task, mandate, projects, at, { allowAlternatives, requirePublicReleaseQuote, editorialPullSyntaxVersion }) {
+    const key = selectionKey(mandate, task);
     const frozen = readRecord(join(directory, key + '.json'));
     if (frozen) return frozen;
     const used = usedUrls(mandate, task, at);
@@ -270,20 +274,24 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     // An empty read is transient. A restart should poll again, while a partially
     // reviewed selection must keep the original source text and cost identity.
     if (!candidates.length) return { candidates };
-    return putRecord(directory, key, { mandateId: mandate.id, taskId: task.id, candidates });
+    return putRecord(directory, key, { mandateId: mandate.id, taskId: task.id, candidates, editorialPullSyntaxVersion });
   }
 
   async function editorialContextFor({ mandate, task, facts }) {
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id ||
         mandate.state !== 'active' || !matchesContract(mandate) || !publicNewsTask(task)) return facts;
     const maximumPerFact = facts.length === 1 ? 2 : 1;
+    let selection;
     return Promise.all(facts.map(async (fact, index) => {
       if (fact.privateSourceScope || !fact.reviewedSource) return fact;
       if (index >= 2) return fact;
       const key = 'editorial-' + digest(JSON.stringify([mandate.id, task.id, fact.claimId, fact.sourceDigest]));
       let frozen = readRecord(join(directory, key + '.json'));
       if (!frozen) {
-        const editorialContext = await mergedReleaseDetails(fact, fetchImpl);
+        // Historical selections keep their original PR parsing even if no context was saved yet.
+        selection ??= readRecord(join(directory, selectionKey(mandate, task) + '.json')) ?? {};
+        const attributedPulls = selection.editorialPullSyntaxVersion === ATTRIBUTED_PULL_SYNTAX_VERSION;
+        const editorialContext = await mergedReleaseDetails(fact, fetchImpl, attributedPulls);
         frozen = putRecord(directory, key, { editorialContext });
       }
       return frozen.editorialContext.length ? { ...fact, editorialContext: frozen.editorialContext.slice(0, maximumPerFact) } : fact;
@@ -325,8 +333,11 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     const publicTask = publicNewsTask(task);
     const scopedPublicReview = registerPublic && publicTask && scope.newsSite && !allowedIds.size;
     const allowAlternatives = publicTask && !allowedIds.size;
+    const requireQuote = requirePublicReleaseQuote === true && allowAlternatives && !privateDraft;
+    const editorialPullSyntaxVersion = requireQuote && scope.newsSite && !scope.sources?.length &&
+      step?.output?.newsWriterQuoteRequest === undefined ? ATTRIBUTED_PULL_SYNTAX_VERSION : undefined;
     const { candidates } = await select(task, mandate, projects, clock(), {
-      allowAlternatives, requirePublicReleaseQuote: requirePublicReleaseQuote === true && allowAlternatives && !privateDraft,
+      allowAlternatives, requirePublicReleaseQuote: requireQuote, editorialPullSyntaxVersion,
     });
     const sourceStatus = { candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 };
     const facts = [];
