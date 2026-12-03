@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { DAY, WEEK, fail } from './core-store.mjs';
 import { digest, putRecord, readRecord } from './files.mjs';
 import { hashText } from '../domain/hash.mjs';
+import { isMarketEditorialObjective, marketEditorialSourceProof, readMarketEditorialCandidates } from '../domain/market-editorial-sources.mjs';
 import { scanSensitiveText } from '../domain/policy.mjs';
 import { boundedFeedJson, identifySourceCandidate } from './sources.mjs';
 
@@ -201,6 +202,44 @@ async function mergedReleaseDetails(fact, fetchImpl, attributedPulls) {
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
   register, registerPublic, privateFacts, resolveClaims, usedUrls, hasPublicReleaseQuote, registeredFeeds = new Map() }) {
   const cache = new Map();
+  let marketPoll;
+  async function readMarketFacts(mandate, task, at) {
+    const key = 'market-' + selectionKey(mandate, task);
+    let frozen = readRecord(join(directory, key + '.json'));
+    if (frozen && (frozen.mandateRevision !== mandate.revision || frozen.taskId !== task.id)) {
+      fail(422, 'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE', '本次市场选题必须沿用原授权和原任务。');
+    }
+    if (!frozen) {
+      if (!marketPoll || at - marketPoll.startedAt >= 15 * 60_000) {
+        marketPoll = { startedAt:at, result:readMarketEditorialCandidates(at, fetchImpl) };
+      }
+      const pending = marketPoll;
+      const { candidates, observedAt, publishersRead, discussionAvailable } = await pending.result;
+      const used = usedUrls(mandate, task, at);
+      const selected = candidates.find(({ candidate }) => !used.has(candidate.sourceUrl) &&
+        !scanSensitiveText(candidate.sourceExcerpt).length);
+      if (!selected) {
+        if (publishersRead < 3 && marketPoll === pending) marketPoll = undefined;
+        fail(503, publishersRead ? 'NEWS_SOURCE_NO_NEW_MATERIAL' : 'BOT_NEWS_SOURCES_UNAVAILABLE',
+          publishersRead ? '当前未发现尚未发布、适合产品经理解读且可核对的官方消息。' : '暂时无法读取市场选题的官方发布源。');
+      }
+      frozen = putRecord(directory, key, { mandateRevision:mandate.revision, taskId:task.id, candidate:selected.candidate,
+        ranking:{ observedAt, publishersRead, discussionAvailable, relevance:selected.relevance, timeAdjustedScore:selected.score,
+          ...(selected.signal ? { discussion:selected.signal } : {}) } });
+    }
+    const candidate = frozen.candidate;
+    if (!isFresh(candidate.publishedAt, at)) {
+      fail(422, 'NEWS_COPY_REVIEW_SOURCE_CHANGED', '原市场选题来源已超过本期时效窗口。');
+    }
+    const { id:claimId, sourceDigest } = identifySourceCandidate(candidate);
+    const excerptHash = hashText(candidate.sourceExcerpt);
+    const proof = marketEditorialSourceProof({ url:candidate.sourceUrl, publishedAt:candidate.publishedAt, sourceDigest, excerptHash });
+    return [{ ...candidate, claimId, sourceDigest, state:'approved', reviewedSource:{
+      claimId, registeredClaimUrl:candidate.sourceUrl, excerpt:candidate.sourceExcerpt, sha256:excerptHash,
+      claimSourceReview:{ method:'publisher-feed-readback/v1', hash:proof },
+    } }];
+  }
+
   async function readCandidates(project, at, pageSize) {
     const path = pageSize ? '?per_page=' + pageSize : '/latest';
     const response = await readRelease(`https://api.github.com/repos/${project}/releases${path}`, fetchImpl);
@@ -298,7 +337,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     }));
   }
 
-  const read = async ({ mandate, task, step, auth, runReview, requirePublicReleaseQuote }) => {
+  const read = async ({ mandate, task, step, auth, runReview, requirePublicReleaseQuote, productEditorial = false }) => {
     const scope = mandate.trustScope;
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
         !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
@@ -306,6 +345,11 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     const unavailable = () => fail(422, 'BOT_NEWS_SOURCE_SCOPE_UNAVAILABLE',
       '本委托限定的来源无法用于官方发行资讯，请核对来源或已审核的事实编号。');
     if (!projects.length) unavailable();
+    if (publicNewsTask(task) && isMarketEditorialObjective(mandate.objective)) {
+      if (!productEditorial || !scope.newsSite || scope.sources?.length || scope.claimIds?.length ||
+          projects.length !== PROJECTS.length || mandate.workMode === 'draft_only') unavailable();
+      return readMarketFacts(mandate, task, clock());
+    }
     if (scope.sources?.length) {
       const authorized = scope.sources.map(id => {
         const feed = registeredFeeds.get(id);
