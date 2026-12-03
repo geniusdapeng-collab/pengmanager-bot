@@ -10,6 +10,7 @@ import { browserTaskAuthorizes, configuredBrowserTargets, deriveNativeCapability
 import { newsBriefContract, quickTaskClaims } from "./quick-task.mjs";
 import { createNewsModelBalance, isOfficialNewsModelEndpoint } from "./news-model-balance.mjs";
 import { createNewsSubmission } from "./news-submission.mjs";
+import { hasPublicReleaseQuote } from "./news-brief.mjs";
 import { createNewsFactReader, deliveredNewsUrls, readPinnedNewsMetadata } from "./news-sources.mjs";
 import { createPublicNewsRegistration } from "./news-public-facts.mjs";
 import { createPrivateNewsFacts } from "./news-scoped-facts.mjs";
@@ -117,7 +118,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
     const sources = createSources({ dataDir, core, ctx: sys, sources: settings.sources, mode });
     const dev = real && settings.dev ? createDevConnector({ ...settings.dev, mode, apiKey: env.BOT_DEV_API_KEY }) : null;
     const readNewsFacts = createNewsFactReader({ directory: privateDirectory(join(dataDir, "news-sources")), mode,
-      matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered,
+      matchesContract: mandate => Boolean(newsBriefContract(mandate)), registeredFeeds: sources.registered, hasPublicReleaseQuote,
       privateFacts: createPrivateNewsFacts({ directory: privateDirectory(join(dataDir, "news-private-facts")), approval, readMetadata: readPinnedNewsMetadata }),
       register: (candidate, runReview) => approveSourceCandidate({ candidate, runReview, app, approval }),
       registerPublic: createPublicNewsRegistration({ app, approval, core, newsSite }),

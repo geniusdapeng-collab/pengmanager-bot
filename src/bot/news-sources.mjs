@@ -195,14 +195,17 @@ async function mergedReleaseDetails(fact, fetchImpl) {
 }
 
 export function createNewsFactReader({ directory, mode, matchesContract, fetchImpl = fetch, clock = Date.now,
-  register, registerPublic, privateFacts, resolveClaims, usedUrls, registeredFeeds = new Map() }) {
+  register, registerPublic, privateFacts, resolveClaims, usedUrls, hasPublicReleaseQuote, registeredFeeds = new Map() }) {
   const cache = new Map();
   async function readCandidates(project, at, pageSize) {
     const path = pageSize ? '?per_page=' + pageSize : '/latest';
     const response = await readRelease(`https://api.github.com/repos/${project}/releases${path}`, fetchImpl);
     if (pageSize && !Array.isArray(response)) fail(503, 'BOT_NEWS_SOURCES_UNAVAILABLE', '官方发行列表不可用。');
     const releases = pageSize ? response.slice(0, pageSize) : [response];
-    return releases.map(release => releaseCandidate(project, release, at)).filter(Boolean);
+    return releases.flatMap(release => {
+      const candidate = releaseCandidate(project, release, at);
+      return candidate ? [{ candidate, quotable: hasPublicReleaseQuote?.(candidate, release.body) }] : [];
+    });
   }
 
   async function readRecentCandidates(project, at) {
@@ -235,7 +238,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     return read;
   }
 
-  async function select(task, mandate, projects, at, allowAlternatives) {
+  async function select(task, mandate, projects, at, { allowAlternatives, requirePublicReleaseQuote }) {
     const key = digest(JSON.stringify([mandate.id, task.id]));
     const frozen = readRecord(join(directory, key + '.json'));
     if (frozen) return frozen;
@@ -247,10 +250,12 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     const reads = await Promise.allSettled(projects.map(project => pollRelease(project, at, history)));
     const available = reads.filter(read => read.status === 'fulfilled').map(read => read.value);
     const limited = available.some(read => read.limited);
-    const found = available.flatMap(read => read.candidates).filter(item => !used.has(item.sourceUrl));
+    const eligible = ({ candidates }) => candidates.filter(({ candidate, quotable }) =>
+      !used.has(candidate.sourceUrl) && (!requirePublicReleaseQuote || quotable === true)).map(({ candidate }) => candidate);
+    const found = available.flatMap(eligible);
     if (limited && !found.length) {
       const latest = await pollRelease(projects[0], at);
-      found.push(...latest.candidates.filter(item => !used.has(item.sourceUrl)));
+      found.push(...eligible(latest));
     }
     const distinct = new Map();
     for (const item of found) {
@@ -285,7 +290,7 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     }));
   }
 
-  const read = async ({ mandate, task, step, auth, runReview }) => {
+  const read = async ({ mandate, task, step, auth, runReview, requirePublicReleaseQuote }) => {
     const scope = mandate.trustScope;
     if (mode !== 'real' || task.dataMode !== 'real' || task.mandateId !== mandate.id || mandate.state !== 'active' ||
         !matchesContract(mandate) || !task.requiredOutcomes?.some(r => r.id === 'daily-news-brief' && r.outcome === 'result') || !scope) return [];
@@ -319,7 +324,10 @@ export function createNewsFactReader({ directory, mode, matchesContract, fetchIm
     if (privateDraft && !privateFacts) unavailable();
     const publicTask = publicNewsTask(task);
     const scopedPublicReview = registerPublic && publicTask && scope.newsSite && !allowedIds.size;
-    const { candidates } = await select(task, mandate, projects, clock(), publicTask && !allowedIds.size);
+    const allowAlternatives = publicTask && !allowedIds.size;
+    const { candidates } = await select(task, mandate, projects, clock(), {
+      allowAlternatives, requirePublicReleaseQuote: requirePublicReleaseQuote === true && allowAlternatives && !privateDraft,
+    });
     const sourceStatus = { candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 };
     const facts = [];
     const represented = new Set();

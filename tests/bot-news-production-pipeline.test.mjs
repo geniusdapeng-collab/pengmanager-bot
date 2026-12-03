@@ -784,8 +784,9 @@ for (const scenario of ['settled replay', 'release body drift', 'writer wire dri
       } });
     const verifiedFacts = (facts, body = releaseBody) => facts.map(row => ({ ...row, releaseBody:body, releaseBodyHash:hashText(body) }));
     const operations = createBotOperations({ mode:'real', clock:() => now, modelReady:true, newsSite:site, perRequestMetering:true,
-      async readNewsFacts({ runReview }) {
+      async readNewsFacts({ runReview, requirePublicReleaseQuote }) {
         const { output } = core.getTask(taskId, owner).steps[0];
+        assert.equal(requirePublicReleaseQuote, !legacy, 'only the pinned quote-choice writer filters source discovery');
         if (!legacy) {
           assert.equal(output.newsWriterQuoteVersion, 1, 'new wire version must already be durable before fact review');
           assert.match(output.newsWriterQuoteScope, /^[a-f0-9]{64}$/u);
