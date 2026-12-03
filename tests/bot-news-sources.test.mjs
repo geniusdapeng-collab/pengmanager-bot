@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hasPublicReleaseQuote } from '../src/bot/news-brief.mjs';
 import { createNewsFactReader, deliveredNewsUrls, releaseCandidate } from '../src/bot/news-sources.mjs';
-import { digest } from '../src/bot/files.mjs';
+import { digest, putRecord, readRecord } from '../src/bot/files.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
 
 const now = Date.parse('2026-01-12T10:00:00Z');
@@ -332,6 +332,107 @@ test('official release-cited pull context uses only anonymous same-repo merged A
   assert.deepEqual(fetched, [history, endpoint, postReleaseEndpoint]);
   const restored = createNewsFactReader({ ...options, fetchImpl: () => assert.fail('unexpected repeated network read') });
   assert.deepEqual((await restored(publicRequest))[0].editorialContext, fact.editorialContext);
+});
+
+const quotePublication = { ...publicRequest, requirePublicReleaseQuote: true,
+  mandate: { ...publicRequest.mandate, trustScope: { ...scope.trustScope, newsSite: {} } } };
+const attributedNote = '- Honor tokenizer-configured control-token sanitization in chat templates (#12) by @release-author';
+
+test('new unbound quote publications bind canonical relative pull attribution under the existing two-pull limit', async t => {
+  const quoteRelease = release(project, { body: [
+    '- Ignore a repository link to https://github.com/other/repo/pull/4',
+    '- Ignore a nonterminal attribution (#5) by @release-author for the examples',
+    '- Ignore a malformed pull number (#06) by @release-author',
+    '- Ignore a path in place of an author (#7) by @release-author/example',
+    '- chore: Ignore maintenance (#8) by @release-author',
+    attributedNote,
+    '- Read the processing details in this related pull request (#17) by @another-author',
+    '- Keep this extra linked pull outside the two-reference limit (#19) by @another-author',
+  ].join('\n') });
+  const fetched = [];
+  const { read, options } = reader(t, { fetchImpl: async (input, init) => {
+    fetched.push([input, init.credentials, init.redirect]);
+    if (input === history) return Response.json([quoteRelease]);
+    const number = Number(input.split('/').at(-1));
+    return Response.json({ url: input, html_url: `https://github.com/${project}/pull/${number}`, number, merged: true,
+      merged_at: previousRelease.published_at, base: { repo: { full_name: number === 12 ? project : 'other/repo' } },
+      title: 'Honor configured control-token handling', body: 'Only applies to tokenized output with the configured default enabled.' });
+  } });
+  const [fact] = await read(quotePublication);
+  assert.deepEqual(fetched, [history, `https://api.github.com/repos/${project}/pulls/12`,
+    `https://api.github.com/repos/${project}/pulls/17`].map(url => [url, 'omit', 'error']));
+  assert.deepEqual(fact.editorialContext?.map(row => row.url), [`https://github.com/${project}/pull/12`]);
+  const key = digest(JSON.stringify([scope.id, task.id]));
+  assert.equal(readRecord(join(options.directory, key + '.json')).editorialPullSyntaxVersion, 2);
+  const restored = createNewsFactReader({ ...options, fetchImpl(input) {
+    fetched.push(input);
+    return new Response(null, { status: 503 });
+  } });
+  const calls = fetched.length;
+  assert.deepEqual(await restored(quotePublication), [fact]);
+  assert.equal(fetched.length, calls);
+});
+
+test('a pre-existing selection keeps historical pull grammar with or without a saved empty editorial record', async t => {
+  const quoteRelease = release(project, { body: attributedNote });
+  const candidate = releaseCandidate(project, quoteRelease, now);
+  const fetched = [];
+  const { read, options } = reader(t, { fetchImpl(input) {
+    fetched.push(input);
+    return new Response(null, { status: 503 });
+  } });
+  for (const cached of [true, false]) {
+    const originalTask = { ...publicTask, id: `task-original-${cached}` };
+    const key = digest(JSON.stringify([scope.id, originalTask.id]));
+    putRecord(options.directory, key, { mandateId: scope.id, taskId: originalTask.id, candidates: [candidate] });
+    const { id, sourceDigest } = identifySourceCandidate(candidate);
+    const editorialKey = 'editorial-' + digest(JSON.stringify([scope.id, originalTask.id, id, sourceDigest]));
+    if (cached) putRecord(options.directory, editorialKey, { editorialContext: [] });
+    const [fact] = await read({ ...quotePublication, task: originalTask });
+    assert.equal(fact.editorialContext, undefined);
+    assert.equal(readRecord(join(options.directory, key + '.json')).editorialPullSyntaxVersion, undefined);
+    assert.deepEqual(readRecord(join(options.directory, editorialKey + '.json')), { editorialContext: [] });
+  }
+  assert.deepEqual(fetched, []);
+});
+
+test('a prepared writer without a selection file does not adopt new pull syntax', async t => {
+  const quoteRelease = release(project, { body: attributedNote });
+  const fetched = [];
+  const { read, options } = reader(t, { fetchImpl(input) {
+    fetched.push(input);
+    return Response.json([quoteRelease]);
+  } });
+  const step = { output: { newsWriterQuoteRequest: { sourceIdentity: 'a'.repeat(64) } } };
+  const [fact] = await read({ ...quotePublication, step });
+  const key = digest(JSON.stringify([scope.id, task.id]));
+  assert.equal(readRecord(join(options.directory, key + '.json')).editorialPullSyntaxVersion, undefined);
+  assert.equal(fact.editorialContext, undefined);
+  assert.deepEqual(fetched, [history]);
+});
+
+test('an explicitly bound feed or claim keeps its historical editorial selection rules', async t => {
+  const quoteRelease = release(project, { body: attributedNote });
+  const fetched = [];
+  const { read, options } = reader(t, { registeredFeeds: new Map([['owner-releases', {
+    format: 'github-releases', repositoryPath: '/' + project,
+  }]]), fetchImpl(input) {
+    fetched.push(input);
+    return input === history ? Response.json([quoteRelease]) : Response.json(quoteRelease);
+  } });
+  const explicitFeed = { ...quotePublication, mandate: { ...quotePublication.mandate,
+    trustScope: { ...quotePublication.mandate.trustScope, sources: ['owner-releases'] } } };
+  const [feedFact] = await read(explicitFeed);
+  const claimTask = { ...publicTask, id: 'task-bound-claim' };
+  const [claimFact] = await read({ ...quotePublication, task: claimTask, mandate: { ...quotePublication.mandate,
+    trustScope: { ...quotePublication.mandate.trustScope, claimIds: [feedFact.claimId] } } });
+  assert.deepEqual(fetched, [history, latest]);
+  assert.equal(feedFact.editorialContext, undefined);
+  assert.equal(claimFact.editorialContext, undefined);
+  for (const taskId of [task.id, claimTask.id]) {
+    const key = digest(JSON.stringify([scope.id, taskId]));
+    assert.equal(readRecord(join(options.directory, key + '.json')).editorialPullSyntaxVersion, undefined);
+  }
 });
 
 test('public usage retains verified and unresolved publications, and releases settled denials for a later occurrence', () => {
