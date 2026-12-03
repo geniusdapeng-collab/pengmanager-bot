@@ -13,6 +13,7 @@ import { applyPublicNewsQuoteChoice, buildNewsBrief, completePublicNewsQuotes, i
   newsSourceFitsScope, publicNewsEditorialIssues, publicNewsQuoteOptions, publicNewsReaderReviewIssues, publicNewsSelectedQuoteFacts,
   websiteEditionFor } from './news-brief.mjs';
 import { hashObject } from '../domain/hash.mjs';
+import { isMarketEditorialObjective } from '../domain/market-editorial-sources.mjs';
 
 export { CHANNEL_IDS, loadOperationsCatalog, planChannels } from './operations-policy.mjs';
 export { createDevConnector } from './operations-dev.mjs';
@@ -552,13 +553,32 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
   const signed = operations.newsSite?.readOrder(mandate.id, task.id);
   const realPublic = operations.mode === 'real' && !privateSourceScope;
   const publicOutcome = task.requiredOutcomes.some(goal => goal.outcome === 'public');
-  const quoteWriterAvailable = realPublic && publicOutcome && !signed && operations.perRequestMetering &&
-    /^schedule:\d+$/u.test(task.triggerKey) && Boolean(mandate.trustScope.newsSite && operations.newsSite) &&
-    typeof operations.native.readNewsWriterSources === 'function' && typeof operations.native.prepareNewsNotes === 'function';
+  const configuredDirect = realPublic && publicOutcome && !signed && /^schedule:\d+$/u.test(task.triggerKey) &&
+    isMarketEditorialObjective(mandate.objective) &&
+    Boolean(mandate.trustScope.newsSite && operations.newsSite?.allowsDirectPublication?.(mandate.id));
   let readerReviewVersion = step.output?.newsReaderReviewVersion;
   const hasOldBrief = isNewsBrief(step.output?.newsDraft) || isNewsBrief(newsBrief);
   const hasPriorCost = () => core.listCosts(auth, mandate.id).some(row => row.stepId === step.id);
-  if (realPublic && !readerReviewVersion && !hasOldBrief && (step.epoch === 1 || !hasPriorCost())) {
+  const directWriter = step.output?.newsProductEditorialVersion === 1;
+  if (!signed && directWriter && !configuredDirect) {
+    return hold(core, step, auth, operations, { code:'NEWS_DIRECT_AUTHORIZATION_DISABLED' });
+  }
+  // A frozen legacy draft or dispatched request keeps its original workflow.
+  const directPublication = configuredDirect && (directWriter || (!hasOldBrief &&
+    step.output?.newsWriterQuoteRequest === undefined && !hasPriorCost()));
+  const quoteWriterAvailable = !directPublication && realPublic && publicOutcome && !signed && operations.perRequestMetering &&
+    /^schedule:\d+$/u.test(task.triggerKey) && Boolean(mandate.trustScope.newsSite && operations.newsSite) &&
+    typeof operations.native.readNewsWriterSources === 'function' && typeof operations.native.prepareNewsNotes === 'function';
+  if (directPublication) {
+    const directScope = newsWriterAuthority(operations, mandate, task);
+    if (directWriter && step.output.newsProductEditorialScope !== directScope) newsWriterScopeChanged();
+    if (!directWriter) {
+      step.output = { ...step.output, newsProductEditorialVersion:1, newsProductEditorialScope:directScope };
+      await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
+    }
+  }
+  const productEditorial = directPublication && step.output?.newsProductEditorialVersion === 1;
+  if (!directPublication && realPublic && !readerReviewVersion && !hasOldBrief && (step.epoch === 1 || !hasPriorCost())) {
     const newWriter = quoteWriterAvailable && step.epoch === 1 && readerReviewVersion === undefined &&
       step.output?.newsWriterQuoteVersion === undefined && step.output?.newsWriterQuoteScope === undefined &&
       step.output?.newsWriterQuoteRequest === undefined && !hasPriorCost();
@@ -570,9 +590,11 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         } : {}) } : {}) };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
-  if (!signed) assertNewsWriterAuthority(core, operations, step, auth);
+  if (!signed && !directPublication) assertNewsWriterAuthority(core, operations, step, auth);
   const reviewVersion = () => ({
     ...(readerReviewVersion === 1 ? { newsReaderReviewVersion:1 } : {}),
+    ...(step.output?.newsProductEditorialVersion === 1 ? { newsProductEditorialVersion:1,
+      newsProductEditorialScope:step.output.newsProductEditorialScope } : {}),
     ...(step.output?.newsWriterQuoteVersion === 1 ? { newsWriterQuoteVersion:1, newsWriterQuoteScope:step.output.newsWriterQuoteScope } : {}),
     ...(step.output?.newsWriterQuoteRequest ? { newsWriterQuoteRequest:step.output.newsWriterQuoteRequest } : {}),
     ...([1, 2].includes(step.output?.newsReaderEvidenceVersion) ? { newsReaderEvidenceVersion:step.output.newsReaderEvidenceVersion } : {}),
@@ -586,17 +608,17 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
     let draft = step.output?.newsDraft;
     let facts;
     if (!isNewsBrief(draft)) {
-      const quoteVersion = step.output?.newsWriterQuoteVersion;
+      const quoteVersion = directPublication ? undefined : step.output?.newsWriterQuoteVersion;
       if ((quoteVersion !== undefined && (quoteVersion !== 1 || !quoteWriterAvailable)) ||
-          (step.output?.newsWriterQuoteRequest !== undefined && quoteVersion !== 1)) newsWriterScopeChanged();
+          (!directPublication && step.output?.newsWriterQuoteRequest !== undefined && quoteVersion !== 1)) newsWriterScopeChanged();
       const reviewFact = chargeReview(core, operations, step, auth);
       const runReview = (input, run) => dispatchNewsModel(operations, () => {
         if (step.output?.newsWriterQuoteRequest !== undefined) newsWriterScopeChanged();
-        assertNewsWriterAuthority(core, operations, step, auth);
+        if (!directPublication) assertNewsWriterAuthority(core, operations, step, auth);
         return reviewFact(input, run);
       });
       facts = await operations.readNewsFacts?.({ mandate, task, step, auth, runReview,
-        requirePublicReleaseQuote: quoteVersion === 1 }) ?? [];
+        requirePublicReleaseQuote: quoteVersion === 1, ...(productEditorial ? { productEditorial:true } : {}) }) ?? [];
       if (!facts.length) return hold(core, step, auth, operations, {
         state:'retry', code:operations.mode === 'fixture' ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
       });
@@ -612,29 +634,36 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         const { copy, selectedFacts, issuedAt } = await writeNewsWithQuotes(core, operations, step, auth, mandate, facts, now);
         draft = buildNewsBrief({ facts:selectedFacts, now:issuedAt, copy });
       } else {
-        const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]) }));
+        const requestIdentity = hashObject(withEditorialContext(facts, { objective, facts: facts.map(fact => [fact.claimId, fact.sourceDigest]),
+          ...(productEditorial ? { productEditorial:true } : {}) }));
         const copy = await dispatchNewsModel(operations, () => paidAction(core, operations, step, auth, 'news_brief_edit',
           () => operations.native.composeNewsNotes({ objective, facts, privateSourceScope,
-            ...(usesLegacyReview() ? { legacyReaderReview:true } : {}) }), { requestIdentity }));
+            ...(productEditorial ? { productEditorial:true } : usesLegacyReview() ? { legacyReaderReview:true } : {}) }), { requestIdentity }));
         draft = buildNewsBrief({ facts, now, copy:copy?.value, privateSourceScope, restorePublicQuoteDelimiters:realPublic && publicOutcome });
       }
-      if (!draft) return hold(core, step, auth, operations, { code: 'NEWS_EDITORIAL_REVIEW_REQUIRED' });
+      if (!draft) return hold(core, step, auth, operations, {
+        code: directPublication ? 'NEWS_ARTICLE_INCOMPLETE' : 'NEWS_EDITORIAL_REVIEW_REQUIRED',
+      });
       // The writer can replay an old wire, then advance to the new copy editor
       // because a job with no draft checkpoint never dispatched a copy edit.
-      if (realPublic) readerReviewVersion = 1;
-      step.output = { newsDraft:draft, ...reviewVersion(), ...(realPublic && publicOutcome ? { newsQuoteContext:'pending' } : {}) };
+      if (realPublic && !directPublication) readerReviewVersion = 1;
+      step.output = { newsDraft:draft, ...reviewVersion(), ...(realPublic && publicOutcome && !directPublication ? { newsQuoteContext:'pending' } : {}) };
       await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
     }
-    const { edition, readerIssues } = await copyEditNewsBrief(core, operations, step, auth, mandate, task, draft, { facts, legacyReaderReview:usesLegacyReview() });
+    const { edition, readerIssues } = directPublication ? { edition:websiteEditionFor(draft) }
+      : await copyEditNewsBrief(core, operations, step, auth, mandate, task, draft, { facts, legacyReaderReview:usesLegacyReview() });
+    if (!edition) return hold(core, step, auth, operations, { code:'NEWS_ARTICLE_INCOMPLETE' });
     newsBrief = edition;
-    step.output = { newsBrief, reviewedNewsDigest:newsBrief.digest, ...reviewVersion(), ...newsReaderReviewOutput(newsBrief, readerIssues, operations) };
+    step.output = { newsBrief, ...reviewVersion(), ...(!directPublication ? {
+      reviewedNewsDigest:newsBrief.digest, ...newsReaderReviewOutput(newsBrief, readerIssues, operations),
+    } : {}) };
     await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
   }
   if (publicOutcome) {
     const signedSite = mandate.trustScope.newsSite;
     if (signedSite && operations.newsSite) {
       // Once a signature exists the site will only accept its original bytes.
-      if (!signed && step.output?.reviewedNewsDigest !== newsBrief.digest &&
+      if (!signed && !directPublication && step.output?.reviewedNewsDigest !== newsBrief.digest &&
           !(isNewsBrief(reviewedEdition) && reviewedEdition.originalDigest === newsBrief.digest)) {
         const { edition:revised, readerIssues } = await copyEditNewsBrief(core, operations, step, auth, mandate, task, newsBrief, { legacyReaderReview:usesLegacyReview() });
         reviewedEdition = linkNewsEdition(revised, newsBrief);
@@ -642,7 +671,7 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
           ...newsReaderReviewOutput(reviewedEdition ?? newsBrief, readerIssues, operations) };
         await core.checkpoint({ id:step.id, epoch:step.epoch, output:step.output }, auth);
       }
-      if (!signed && operations.mode === 'real') {
+      if (!signed && !directPublication && operations.mode === 'real') {
         const issues = await checkNewsEdition(core, operations, step, auth, mandate, task, newsBrief, reviewedEdition ?? newsBrief);
         if (issues.length) return hold(core, step, auth, operations, {
           code:'NEWS_EDITORIAL_QUALITY_REQUIRED', editorialIssues:issues,
@@ -668,9 +697,10 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         ...(reviewedEdition ? { reviewedNewsEdition:reviewedEdition } : {}),
         ...(step.output?.newsReaderReview ? { newsReaderReview:step.output.newsReaderReview } : {}),
         ...(step.output?.newsEditorialRepair ? { newsEditorialRepair:step.output.newsEditorialRepair } : {}) };
-      if (!signed && step.output?.newsPrerequisiteRecovery) assertPrerequisiteRecovery(core, operations, step, auth);
-      else if (!signed) assertNewsWriterAuthority(core, operations, step, auth);
+      if (!signed && !directPublication && step.output?.newsPrerequisiteRecovery) assertPrerequisiteRecovery(core, operations, step, auth);
+      else if (!signed && !directPublication) assertNewsWriterAuthority(core, operations, step, auth);
       const decision = await operations.newsSite.submit({ mandate, task, brief:edition, availableMinor:core.getBudget(mandate.id,auth).availableMinor,
+        ...(directPublication ? { ownerDirect:true } : {}),
         reserve:async (orderHash,limitMinor) => {
           const reservation = core.reserveCost({ id:step.id,epoch:step.epoch,provider:'signed_editorial_submission',requestKey:orderHash,
             requestHash:orderHash,currency:'CNY',reservedMinor:limitMinor },auth);

@@ -82,6 +82,7 @@ export async function createBotHost({ env = process.env, settings = loadSettings
   const readProviderReceipt = id => readRecord(join(dataDir, "provider-receipts", id + ".json"));
   const newsSite = real && newsOrigin ? createNewsSubmission({
     directory: privateDirectory(join(dataDir, 'news-site')), origin: newsOrigin,
+    directMandateIds: env.BOT_NEWS_DIRECT_MANDATE_IDS,
   }) : null;
   const core = createBotCore({ dbPath: join(dataDir, "bot.sqlite"), channels: catalog, mode, journal,
     readProviderReceipt, readNewsPublication: newsSite?.readVerified, readNewsOrder: newsSite?.readOrder,

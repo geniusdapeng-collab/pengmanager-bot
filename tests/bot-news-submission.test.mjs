@@ -325,3 +325,104 @@ test('a private issue uses the reviewed copy and resumes an unavailable source w
   assert.equal(reviews, 1);
   assert.equal(reads, 2);
 });
+
+
+test('owner direct applies to scoped scheduled issues, signs the zero site-review budget and preserves legacy envelopes', async t => {
+  const directory = mkdtempSync(join(realpathSync(tmpdir()),'bot-owner-direct-test-'));
+  t.after(() => rmSync(directory,{recursive:true,force:true}));
+  const productObjective = '每天以产品经理市场选题写一篇 AI BOT 资讯，配图后发布';
+  const mandateId = 'mandate-' + 'a'.repeat(40);
+  const directTask = { id:'task-' + 'b'.repeat(42), mandateId, title:productObjective,
+    requiredOutcomes:[{outcome:'public'}], triggerKey:'schedule:' + issueTime };
+  const legacyTask = { ...directTask, id:'task-' + 'c'.repeat(42), triggerKey:'quick-task:initial' };
+  const orderBytes = new Map();
+  let grant, wrongMode = false, ready = false;
+  const send = async (target,body) => {
+    if (!body) return {status:200,type:'text/html',body:article};
+    const {signature,...payload} = JSON.parse(body);
+    assert.ok(verify(null,Buffer.from(hashObject(payload)),grant.publicKey,Buffer.from(signature,'base64url')));
+    if (orderBytes.has(payload.taskId)) assert.equal(body,orderBytes.get(payload.taskId));
+    orderBytes.set(payload.taskId,body);
+    return {status:200,type:'application/json',body:JSON.stringify({
+      schema:'pengmanager.news-receipt/v1',taskId:payload.taskId,mandateId,briefHash:hashObject(brief),
+      ...(!wrongMode && { publicationMode:payload.publicationMode }), state:ready ? 'public_verified':'processing',
+      cost:ready ? {currency:'CNY',state:'settled',actualMinor:0,receiptRef:hashText('no site review')} : {currency:'CNY',state:'pending'},
+      releaseId:'REL-one',snapshotHash,url,
+    })};
+  };
+  const open = directMandateIds => createNewsSubmission({directory,origin,clock:()=>issueTime,send,directMandateIds});
+  let site = open(mandateId);
+  grant = site.describe(mandateId,true);
+  const mandate = {id:mandateId,state:'active',objective:productObjective,trustScope:{newsSite:{...grant,reviewLimitMinor:70}}};
+  const submit = (task, reserve = assert.fail, ownerDirect = task.id === directTask.id) => site.submit({mandate,task,brief,reserve,settle:assert.fail,ownerDirect,
+    availableMinor:70,assertAuthorized:async()=>{}});
+  assert.equal((await submit(legacyTask,async()=>({costId:'legacy-hold'}))).state,'retry');
+  assert.equal(JSON.parse(orderBytes.get(legacyTask.id)).publicationMode,undefined);
+  assert.equal(JSON.parse(orderBytes.get(legacyTask.id)).budget.limitMinor,70);
+  const ordinaryPlan = {...directTask,id:'task-' + 'd'.repeat(42)};
+  assert.equal((await submit(ordinaryPlan,async()=>({costId:'still-ordinary'}),false)).state,'retry');
+  assert.equal(JSON.parse(orderBytes.get(ordinaryPlan.id)).publicationMode,undefined);
+  assert.equal((await submit(ordinaryPlan,async()=>({costId:'still-ordinary'}),true)).state,'retry');
+  assert.equal((await submit(directTask)).state,'retry');
+  assert.equal(JSON.parse(orderBytes.get(directTask.id)).publicationMode,'owner_direct');
+  assert.equal(JSON.parse(orderBytes.get(directTask.id)).budget.limitMinor,0);
+  site = open('');
+  assert.equal((await submit(directTask)).code,'NEWS_DIRECT_AUTHORIZATION_DISABLED');
+  site = open(mandateId);
+  wrongMode = true;
+  assert.equal((await submit(directTask)).code,'NEWS_SITE_RECEIPT_MISMATCH');
+  wrongMode = false;
+  ready = true;
+  const result = await submit(directTask,assert.fail,false);
+  assert.equal(result.state,'public_verified');
+  assert.equal(result.cost.actualMinor,0);
+});
+
+
+test('the scheduled product-manager editorial runs one source discovery and one writer before its explicit direct submission', async t => {
+  const localObjective = '每天以产品经理市场选题写一篇 AI BOT 最新资讯，配图后自动发布到官网。';
+  const directory = mkdtempSync(join(realpathSync(tmpdir()),'bot-owner-direct-pipeline-'));
+  const journal = openIntentJournal(privateDirectory(join(directory,'journal')), {primaryDirectory:directory,requireSeparateVolume:false});
+  const core = createBotCore({mode:'real',clock:()=>issueTime,dbPath:join(directory,'bot.sqlite'),journal});
+  t.after(() => { core.close(); rmSync(directory,{recursive:true,force:true}); });
+  const mandate = core.createMandate({objective:localObjective,idempotencyKey:'product-manager-direct-mandate',timeZone:'Asia/Shanghai',
+    schedule:{startsAt:issueTime+60_000,intervalMs:86_400_000},budget:{currency:'CNY',limitMinor:50}},owner);
+  const fingerprint = 'a'.repeat(64);
+  core.configureNewsSite(mandate.id,{origin,expectedRevision:1,idempotencyKey:'product-manager-website'},
+    {origin,fingerprint,reviewLimitMinor:0},owner);
+  const task = core.runToday(mandate.id,{idempotencyKey:'market-column-today'},owner);
+  const counts = { fact:0, writer:0, site:0 };
+  const newsSite = {
+    origin,
+    describe(id) { assert.equal(id,mandate.id); return {fingerprint}; },
+    allowsDirectPublication:id => id === mandate.id,
+    readOrder:() => null,
+    async submit(input) {
+      counts.site++;
+      assert.equal(input.ownerDirect,true);
+      assert.equal(input.brief.digest,brief.digest);
+      return {state:'retry',code:'NEWS_SITE_RECEIPT_PENDING'};
+    },
+  };
+  const operations = createBotOperations({mode:'real',clock:()=>issueTime,modelReady:true,perRequestMetering:true,newsSite,
+    async readNewsFacts({productEditorial,requirePublicReleaseQuote}) {
+      counts.fact++;
+      assert.equal(productEditorial,true);
+      assert.equal(requirePublicReleaseQuote,false);
+      return [fact];
+    },
+    native:{mode:'real',async composeNewsNotes({productEditorial,objective}) {
+      counts.writer++;
+      assert.equal(productEditorial,true);
+      assert.equal(objective,localObjective);
+      return {value:copy};
+    },reviewNewsNotes:assert.fail,prepareNewsReaderVerdict:assert.fail} });
+  const leased = core.claim({taskId:task.id},worker);
+  assert.ok(leased);
+  await runBotStep(core,operations,leased,worker);
+  const readback = core.getTask(task.id,owner).steps[0].output;
+  assert.equal(readback.code,'NEWS_SITE_RECEIPT_PENDING');
+  assert.equal(readback.newsProductEditorialVersion,1);
+  assert.match(readback.newsProductEditorialScope,/^[a-f0-9]{64}$/u);
+  assert.deepEqual(counts,{fact:1,writer:1,site:1});
+});
