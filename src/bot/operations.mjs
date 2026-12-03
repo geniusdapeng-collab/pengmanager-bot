@@ -595,7 +595,8 @@ async function prepareNewsBrief(core, operations, step, auth, task, mandate) {
         assertNewsWriterAuthority(core, operations, step, auth);
         return reviewFact(input, run);
       });
-      facts = await operations.readNewsFacts?.({ mandate, task, step, auth, runReview }) ?? [];
+      facts = await operations.readNewsFacts?.({ mandate, task, step, auth, runReview,
+        requirePublicReleaseQuote: quoteVersion === 1 }) ?? [];
       if (!facts.length) return hold(core, step, auth, operations, {
         state:'retry', code:operations.mode === 'fixture' ? 'NEWS_SOURCE_MATERIAL_PENDING' : 'NEWS_SOURCE_NO_NEW_MATERIAL',
       });

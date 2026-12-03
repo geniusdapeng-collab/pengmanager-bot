@@ -380,24 +380,36 @@ function associatedEditorialContext(fact, unit, quote) {
   });
 }
 
+function releaseQuoteEntries(fact) {
+  const { releaseBody } = fact;
+  const units = releaseQuoteUnits(releaseBody);
+  const entries = [];
+  for (const unit of units) {
+    if (unit.heading || unit.indentedCode) continue;
+    const quote = safeReleaseQuote(unit, fact);
+    if (!quote || !releaseBody.includes(quote) || /\[[^\]\n]+\][ \t]*(?:\(|\[)|<[^>\n]+>/u.test(quote) ||
+        /(?:^|\n)[ \t]*(?:\||(?::?-{3,}:?[ \t]*\|))/u.test(quote) ||
+        /^(?:release\b|chore\b|(?:deps:\s*)?bump\b|(?:special\s+)?thanks?\b|contributors?\b|changes since\b|full changelog\b|pip install\b)/iu.test(quote) ||
+        units.some(other => other !== unit && other.text.includes(quote))) continue;
+    entries.push({ quote, editorialContext:associatedEditorialContext(fact, unit, quote) });
+    if (entries.length === MAX_PUBLIC_QUOTE_OPTIONS) break;
+  }
+  return entries;
+}
+
+export function hasPublicReleaseQuote(candidate, body) {
+  // Parse the complete note so clipping the excerpt cannot hide a condition.
+  const releaseBody = body.replaceAll('\r\n', '\n');
+  return !scanSensitiveText(releaseBody).length && releaseQuoteEntries({ project:candidate.project, releaseBody,
+    reviewedSource:{ excerpt:candidate.sourceExcerpt } }).length > 0;
+}
+
 function publicNewsQuoteEntries(facts) {
   if (!validPublicWriterFacts(facts)) return null;
   const options = [];
   for (const fact of facts) {
-    const body = fact.releaseBody;
-    if (typeof body !== 'string' || hashText(body) !== fact.releaseBodyHash) return null;
-    const units = releaseQuoteUnits(body);
-    const entries = [];
-    for (const unit of units) {
-      if (unit.heading || unit.indentedCode) continue;
-      const quote = safeReleaseQuote(unit, fact);
-      if (!quote || !body.includes(quote) || /\[[^\]\n]+\][ \t]*(?:\(|\[)|<[^>\n]+>/u.test(quote) ||
-          /(?:^|\n)[ \t]*(?:\||(?::?-{3,}:?[ \t]*\|))/u.test(quote) ||
-          /^(?:release\b|chore\b|(?:deps:\s*)?bump\b|(?:special\s+)?thanks?\b|contributors?\b|changes since\b|full changelog\b|pip install\b)/iu.test(quote) ||
-          units.some(other => other !== unit && other.text.includes(quote))) continue;
-      entries.push({ quote, editorialContext:associatedEditorialContext(fact, unit, quote) });
-      if (entries.length === MAX_PUBLIC_QUOTE_OPTIONS) break;
-    }
+    if (typeof fact.releaseBody !== 'string' || hashText(fact.releaseBody) !== fact.releaseBodyHash) return null;
+    const entries = releaseQuoteEntries(fact);
     if (!entries.length) return null;
     options.push({ claimId:fact.claimId, entries });
   }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { hasPublicReleaseQuote } from '../src/bot/news-brief.mjs';
 import { createNewsFactReader, deliveredNewsUrls, releaseCandidate } from '../src/bot/news-sources.mjs';
 import { digest } from '../src/bot/files.mjs';
 import { identifySourceCandidate } from '../src/bot/sources.mjs';
@@ -26,7 +27,7 @@ function reader(t, extra = {}) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const byId = new Map();
   const calls = [];
-  const options = { directory, mode: 'real', clock: () => now, matchesContract: () => true,
+  const options = { directory, mode: 'real', clock: () => now, matchesContract: () => true, hasPublicReleaseQuote,
     fetchImpl: async (url, init) => {
       calls.push(url); assert.equal(init.redirect, 'error'); assert.equal(init.headers.Authorization, undefined);
       const repo = new URL(url).pathname.split('/').slice(2, 4).join('/');
@@ -137,6 +138,83 @@ const history = 'https://api.github.com/repos/' + project + '/releases?per_page=
 const shortHistory = history.replace(/8$/u, '2');
 const latest = history.replace(/\?per_page=8$/u, '/latest');
 const overlarge = () => new Response(new Uint8Array(2_000_001));
+
+const unusableNote = '- Explain the [configuration option](https://example.test/settings) before changing the mode.';
+const releaseAt = (version, published_at, body) => release(project, {
+  tag_name: version, html_url: 'https://github.com/' + project + '/releases/tag/' + version, published_at, body,
+});
+
+test('scheduled public discovery qualifies complete quotes before ranking, capping or charging for candidates', async t => {
+  const older = releaseAt('v2.5.0', '2026-01-09T01:02:00Z', '- Display the retry counter when a saved task is reopened.');
+  const viable = { ...previousRelease, body: previousRelease.body + '\n- Display the identifier for the resumed task.' };
+  const trailingCondition = '- The confirmation remains visible in default mode';
+  const longHeading = '## ' + 'x'.repeat(4900 - trailingCondition.length - 4) + '\n';
+  const truncated = releaseAt('v2.7.3', '2026-01-12T07:00:00Z',
+    longHeading + trailingCondition + '\n  - Only while the same session is active.');
+  const newer = [truncated, releaseAt('v2.7.2', '2026-01-12T03:00:00Z', unusableNote),
+    releaseAt('v2.7.1', '2026-01-11T03:00:00Z', unusableNote)];
+  for (const item of newer) {
+    const candidate = releaseCandidate(project, item, now);
+    assert.ok(candidate, 'the release can enter source review without the quote preflight');
+    assert.equal(hasPublicReleaseQuote(candidate, item.body), false);
+  }
+  const attempts = [];
+  const { options } = reader(t, { fetchImpl: async url => {
+    assert.equal(url, history);
+    return Response.json([older, ...newer, viable]);
+  } });
+  const read = createNewsFactReader({ ...options, register() { assert.fail('publication uses its independent source reviewer'); },
+    registerPublic({ candidate, runReview }) {
+      attempts.push(candidate.version);
+      return options.register(candidate, runReview);
+    } });
+  const facts = await read({ ...publicRequest, requirePublicReleaseQuote: true,
+    mandate: { ...publicRequest.mandate, trustScope: { ...scope.trustScope, newsSite: {} } } });
+  assert.deepEqual(facts.map(fact => fact.sourceUrl), [viable.html_url]);
+  assert.deepEqual(attempts, ['v2.6.0']);
+});
+
+test('a complete public history with no quotable release waits without freezing a result or dispatching a review', async t => {
+  let at = now;
+  let releases = [{ ...release(), body: unusableNote }];
+  const attempts = [];
+  const { options } = reader(t, { clock: () => at, fetchImpl: async url => {
+    assert.equal(url, history);
+    return Response.json(releases);
+  } });
+  const read = createNewsFactReader({ ...options, register(candidate, review) {
+    attempts.push(candidate.version);
+    return options.register(candidate, review);
+  } });
+  const input = { ...publicRequest, requirePublicReleaseQuote: true };
+  await assert.rejects(read(input), { code: 'NEWS_SOURCE_NO_NEW_MATERIAL',
+    details: { sourceStatus: { reason: 'no_new_material', candidateCount: 0, reviewRejected: 0, reviewNeedsEvidence: 0, readbackUnverified: 0 } } });
+  assert.deepEqual(attempts, []);
+  releases = [previousRelease, ...releases];
+  at += 15 * 60_000;
+  assert.equal((await read(input))[0].sourceUrl, previousRelease.html_url);
+  assert.deepEqual(attempts, ['v2.6.0']);
+});
+
+test('internal news keeps the existing exact-latest source selection without public quote eligibility', async t => {
+  const newest = { ...release(), body: unusableNote };
+  const { read } = reader(t, { fetchImpl: async url => { assert.equal(url, latest); return Response.json(newest); } });
+  const [fact] = await read({ ...request, mandate: publicRequest.mandate, requirePublicReleaseQuote: true });
+  assert.equal(fact.sourceUrl, newest.html_url);
+  assert.ok(fact.reviewedSource.excerpt.endsWith(unusableNote));
+});
+
+test('an already frozen source selection cannot be replaced by the new public quote preflight', async t => {
+  const newest = { ...release(), body: unusableNote };
+  const { read, options } = reader(t, { fetchImpl: async url => {
+    assert.equal(url, history);
+    return Response.json([previousRelease, newest]);
+  } });
+  const original = await read(publicRequest);
+  assert.equal(original[0].sourceUrl, newest.html_url);
+  const restored = createNewsFactReader({ ...options, fetchImpl() { assert.fail('source selection must stay frozen'); } });
+  assert.deepEqual(await restored({ ...publicRequest, requirePublicReleaseQuote: true }), original);
+});
 
 test('a single-repository public occurrence falls back to one in-scope recent release after a denied source', async t => {
   const attempts = [];
