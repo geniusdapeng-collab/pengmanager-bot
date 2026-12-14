@@ -471,7 +471,6 @@ function findOccurrences(words: TalkWord[], unit: number): Occurrence[] {
   for (let i = 0; i + unit <= words.length; i += 1) {
     const slice = words.slice(i, i + unit);
     const text = slice.map((word) => word.text).join("");
-    if (!text) continue;
     occurrences.push({ index: i, start: slice[0]!.start, end: slice[slice.length - 1]!.end, text });
   }
   return occurrences;
@@ -542,22 +541,25 @@ export function detectTalkRepetitions(
     const occurrences = findOccurrences(words, unit);
     for (let i = 0; i < occurrences.length; i += 1) {
       const first = occurrences[i]!;
-      if (claimed.has(first.index)) continue;
+      const claimedUnit = (index: number) => words.slice(index, index + unit).some((_, offset) => claimed.has(index + offset));
+      if (!textLength(first.text) || claimedUnit(first.index)) continue;
       let times = 1;
       let last = first;
-      let j = i + 1;
+      // occurrences 是滑窗。AB AB 的第二次起点是 i + 2，i + 1 比较的是 BA。
+      let j = i + unit;
+      let gapSeconds = 0;
       while (j < occurrences.length) {
         const candidate = occurrences[j]!;
         if (candidate.text !== first.text) break;
         if (candidate.start - last.end > windowSeconds) break;
-        if (claimed.has(candidate.index)) break;
+        if (claimedUnit(candidate.index)) break;
+        gapSeconds = Math.max(gapSeconds, round(candidate.start - last.end));
         times += 1;
         last = candidate;
-        j += 1;
+        j += unit;
       }
       if (times < 2) continue;
-      for (let k = i; k < i + times; k += 1) claimed.add(occurrences[k]!.index);
-      const gapSeconds = round(Math.max(0, last.start - first.end));
+      for (let k = first.index; k < first.index + times * unit; k += 1) claimed.add(k);
       const consecutive = gapSeconds <= TALK_DEFAULTS.rhetoricalGapSeconds;
       /** 整段都是语气词的复述（"这个那个这个那个"）不构成修辞强调。 */
       const allFiller = words.slice(first.index, first.index + unit).every((word) => Boolean(FILLER_LEXICON[word.text]));
@@ -617,7 +619,7 @@ export function detectTalkSelfCorrections(
     const mistakenWords = words
       .filter((entry) => entry.end <= word.start + 0.02 && entry.start >= windowStart)
       .slice(-10);
-    const correctedWords = words.filter((entry) => entry.start >= word.end - 0.02 && entry.start <= sentence.end + 0.02);
+    const correctedWords = words.slice(i + 1).filter(entry => round(entry.end) <= round(sentence.end));
     if (mistakenWords.length === 0 || correctedWords.length === 0) continue;
   const start = mistakenWords[0]!.start;
   const lastCorrected = correctedWords[correctedWords.length - 1]!;
@@ -687,12 +689,22 @@ export function segmentTalkBlocks(
   return blocks;
 }
 
+/** 净语速与逐字稿使用同一时间口径。重叠词只算一次，句内气口不算讲话。 */
+function speechDuration(words: TalkWord[]): number {
+  let cursor = 0, seconds = 0;
+  for (const word of words) {
+    seconds += Math.max(0, word.end - Math.max(cursor, word.start));
+    cursor = Math.max(cursor, word.end);
+  }
+  return seconds;
+}
+
 export function computeTalkStats(
   sentences: TalkSentence[],
   analysis: Omit<TalkAnalysis, "stats">,
 ): TalkTranscriptStats {
   const words = flattenTalkWords(sentences);
-  const speechSeconds = sentences.reduce((sum, sentence) => sum + (sentence.end - sentence.start), 0);
+  const speechSeconds = speechDuration(words);
   const pauseSeconds = analysis.pauses.reduce((sum, pause) => sum + pause.durationSeconds, 0);
   const deadAirSeconds = analysis.pauses
     .filter((pause) => pause.kind === "dead")
@@ -706,7 +718,7 @@ export function computeTalkStats(
     fillerRate: wordCount > 0 ? round(analysis.fillers.length / wordCount) : 0,
     pauseSeconds: round(pauseSeconds),
     deadAirSeconds: round(deadAirSeconds),
-    wpm: speechSeconds > 0.5 ? Math.round((wordCount / speechSeconds) * 60) : 0,
+    wpm: speechSeconds > 0 ? Math.round(textLength(words.map(w => w.text).join("")) / speechSeconds * 60) : 0,
   };
 }
 
@@ -833,10 +845,7 @@ export function computeTalkProsody(
   const pauses = options.pauses ?? [];
   const raw = sentences.map((sentence) => {
     const chars = textLength(sentence.text);
-    const inner = sentence.words.length > 0
-      ? sentence.words[sentence.words.length - 1]!.end - sentence.words[0]!.start
-      : 0;
-    const spokenSeconds = inner > 0.2 ? inner : sentence.end - sentence.start;
+    const spokenSeconds = speechDuration(sentence.words) || sentence.end - sentence.start;
     const charsPerSecond = spokenSeconds > 0 ? chars / spokenSeconds : 0;
     const innerPauses = pauses.filter((pause) => pause.start >= sentence.start - 0.02 && pause.end <= sentence.end + 0.02);
     return {
@@ -1183,10 +1192,13 @@ const splitTangents = options.splitTangents ?? false;
       protectedWindows.push({ start: correction.start, end: correction.end, kind: "self-correction" });
     }
   }
+  const sentenceById = new Map(sentences.map(sentence => [sentence.id, sentence]));
   for (const peak of emotion.peaks) {
+    // 峰值时间是句首。长句的情绪落点常在末尾，保护至句末后的回落。
+    const sentence = sentenceById.get(peak.sentenceId);
     protectedWindows.push({
       start: Math.max(0, peak.t - protectPeakSeconds),
-      end: Math.min(deadline, peak.t + protectPeakSeconds),
+      end: Math.min(deadline, (sentence?.end ?? peak.t) + protectPeakSeconds),
       kind: peak.kind === "humor_peak" ? "humor" : "emotion-peak",
     });
   }
@@ -1279,10 +1291,10 @@ for (const [index, filler] of analysis.fillers.entries()) {
 }
 
   /* ---- ② 停顿 ---- */
-  let pauseKeptSeconds = 0;
   const pauseTotalSeconds = analysis.pauses.reduce((sum, pause) => sum + pause.durationSeconds, 0);
   for (const pause of analysis.pauses) {
-    const protection = protectionOf(pause.start, pause.end);
+    const leading = pause.start === 0;
+    const protection = leading ? null : protectionOf(pause.start, pause.end);
     let keep = pause.durationSeconds;
     let reason: TalkCutReason = pause.kind === "breath" ? "breath-keep" : pause.kind === "thinking" ? "thinking-pause-trim" : "dead-air";
     let humanValue = 0.4;
@@ -1298,7 +1310,6 @@ for (const [index, filler] of analysis.fillers.entries()) {
       humanValue = 0.25;
     }
     const removed = round(pause.durationSeconds - keep);
-    pauseKeptSeconds += keep;
     if (removed <= 0.02) {
       pushDecision({
         action: "keep",
@@ -1312,14 +1323,17 @@ for (const [index, filler] of analysis.fillers.entries()) {
       });
       continue;
     }
-    cuts.push({ start: pause.start + keep, end: pause.end, reason });
+    // 片头只留首词前的气口，避免产生孤立的纯静音段。句间留白仍依附上句。
+    const keepFrom = leading ? round(pause.end - keep) : pause.start;
+    const keepTo = leading ? pause.end : round(pause.start + keep);
+    cuts.push({ start: leading ? pause.start : keepTo, end: leading ? keepFrom : pause.end, reason });
     pushDecision({
       action: "trim",
       target: "pause",
       start: pause.start,
       end: pause.end,
-      keepFrom: pause.start,
-      keepTo: round(pause.start + keep),
+      keepFrom,
+      keepTo,
       reason,
       humanValue,
       refs: [pause.id],
@@ -1401,7 +1415,15 @@ for (const [index, filler] of analysis.fillers.entries()) {
   /* ---- ④ 自纠 ---- */
   for (const correction of analysis.selfCorrections) {
     if (selfCorrectionPolicy === "trim-mistake") {
-      const mistakeEnd = Math.min(correction.end, correction.start + Math.max(0.2, Math.min(2, correction.durationSeconds / 2)));
+      // 用已标注的纠正后原文回查首词。取时间中点会切进词内或留下半句口误。
+      const spanWords = words.filter(word => word.start >= correction.start - 0.001 && word.end <= correction.end + 0.001);
+      let corrected = "";
+      let index = spanWords.length;
+      while (index > 0 && corrected.length < correction.corrected.length) corrected = spanWords[--index]!.text + corrected;
+      if (index < 1 || !corrected || corrected !== correction.corrected || !spanWords[index - 1]!.text.startsWith(correction.cue)) {
+        throw new Error(`自纠标记 ${correction.id} 无法对齐纠正后原文，请复核逐字稿词界`);
+      }
+      const mistakeEnd = round(spanWords[index]!.start);
       cuts.push({ start: correction.start, end: mistakeEnd, reason: "repetition" });
       pushDecision({
         action: "cut",
@@ -1462,7 +1484,6 @@ if (splitCandidates.length > 0 && !splitTangents) {
   const merged = mergeSpans(cuts, deadline);
   let fillerKept = keptFillers.size;
   let fillerKeepRate = analysis.fillers.length > 0 ? round(fillerKept / analysis.fillers.length, 3) : 1;
-  let pauseKeepRate = pauseTotalSeconds > 0 ? round(pauseKeptSeconds / pauseTotalSeconds, 3) : 1;
 
   /* ---- ⑦ 人味下限补偿：删过头时把"最该留的"恢复回来 ---- */
   if (analysis.fillers.length > 0 && fillerKeepRate < fillerFloor) {
@@ -1496,39 +1517,62 @@ if (splitCandidates.length > 0 && !splitTangents) {
     }
     notes.push("触发人味下限补偿：语气词删除比例过高，已按可删性从低到高恢复若干语气词");
   }
+  // 两侧的语音被剪掉后，残留的纯静音不得跨剪口并回原片。只处理无词区，不能吞掉短词。
+  const isolated = subtractSpans({ start: 0, end: deadline }, merged)
+    .filter(span => !words.some(word => round(word.start) < span.end && round(word.end) > span.start));
+  if (isolated.length) {
+    for (const span of isolated) {
+      pushDecision({
+        ...span, action: "cut", target: "pause", reason: "dead-air", humanValue: 0.1,
+        refs: analysis.pauses.filter(pause => overlapSeconds(span, pause) > 0).map(pause => pause.id),
+        note: "相邻语音已删，孤立静音无法附着在保留词上，随相邻剪口移除",
+      });
+    }
+    const combined = mergeSpans([...merged, ...isolated.map(span => ({ ...span, reason: "dead-air" as const }))], deadline);
+    merged.splice(0, merged.length, ...combined);
+  }
+  const keptPauseSeconds = () => round(analysis.pauses.reduce((sum, pause) => {
+    const cut = merged.reduce((acc, span) => acc + overlapSeconds(span, pause), 0);
+    return sum + Math.max(0, pause.durationSeconds - cut);
+  }, 0));
+  let pauseKeptSeconds = keptPauseSeconds();
+  let pauseKeepRate = pauseTotalSeconds > 0 ? round(pauseKeptSeconds / pauseTotalSeconds) : 1;
   if (pauseTotalSeconds > 0 && pauseKeepRate < pauseFloor) {
     const between = analysis.pauses
       .filter((pause) => pause.betweenSentences)
       .sort((a, b) => b.durationSeconds - a.durationSeconds);
     for (const pause of between) {
       if (pauseKeepRate >= pauseFloor) break;
-      const currentCut = merged.find((span) => span.start >= pause.start - 0.03 && span.end <= pause.end + 0.03);
+      const currentCut = merged.find(span => overlapSeconds(span, pause) > 0.005);
       if (!currentCut) continue;
       const cutInPause = merged.reduce((sum, span) => sum + overlapSeconds(span, pause), 0);
       const keepSoFar = round(pause.durationSeconds - cutInPause);
-      const add = Math.min(currentCut.end - currentCut.start, round(TALK_DEFAULTS.protectedPauseKeepSeconds - keepSoFar));
+      const add = Math.min(overlapSeconds(currentCut, pause), round(TALK_DEFAULTS.protectedPauseKeepSeconds - keepSoFar));
       if (add <= 0.05) continue;
-      /** 同样用区间减法恢复（从被删部分的第一秒往回restore），保证指标与区间一致。 */
-      const restored = removeIntervalFromSpans(merged, { start: currentCut.start, end: round(currentCut.start + add) });
+      // 仅从相邻保留片段扩展，不能在两个删除区间间恢复出孤立静音。
+      const fromLeft = currentCut.start > pause.start;
+      if (!fromLeft && currentCut.end >= pause.end) continue;
+      const start = fromLeft ? currentCut.start : round(currentCut.end - add);
+      const end = round(start + add);
+      const restored = removeIntervalFromSpans(merged, { start, end });
       merged.splice(0, merged.length, ...restored);
       /** 立刻按最终区间重算指标：循环的停止条件与决策备注都要用真数，不能用自报数。 */
-      pauseKeptSeconds = round(analysis.pauses.reduce((sum, entry) => {
-        const cut = merged.reduce((acc, span) => acc + overlapSeconds(span, entry), 0);
-        return sum + Math.max(0, entry.durationSeconds - cut);
-      }, 0), 3);
+      pauseKeptSeconds = keptPauseSeconds();
       pauseKeepRate = pauseTotalSeconds > 0 ? round(pauseKeptSeconds / pauseTotalSeconds, 3) : 1;
       pushDecision({
         action: "keep",
         target: "pause",
-        start: pause.start,
-        end: round(pause.start + add),
+        start,
+        end,
         reason: "human-floor-keep",
         humanValue: 0.7,
         refs: [pause.id],
-        note: `停顿保留率 ${pauseKeepRate} 低于下限 ${pauseFloor}：恢复句间停顿 ${round(add)}s，段落之间需要呼吸`,
+        note: `恢复句间停顿 ${round(add)}s，停顿保留率更新为 ${pauseKeepRate}（下限 ${pauseFloor}）`,
       });
     }
-    notes.push("触发人味下限补偿：停顿保留不足，已恢复部分句间停顿");
+    notes.push(pauseKeepRate < pauseFloor
+      ? "可安全恢复的句间停顿不足，停顿保留率仍低于下限，需复核"
+      : "触发人味下限补偿，已恢复部分句间停顿");
   }
 
   /**
@@ -1539,12 +1583,6 @@ if (splitCandidates.length > 0 && !splitTangents) {
     analysis.fillers.length > 0
     && merged.reduce((sum, span) => sum + overlapSeconds(span, filler), 0) < (filler.end - filler.start) * 0.5).length;
   fillerKeepRate = analysis.fillers.length > 0 ? round(fillerKept / analysis.fillers.length, 3) : 1;
-  pauseKeptSeconds = round(analysis.pauses.reduce((sum, pause) => {
-    const cut = merged.reduce((acc, span) => acc + overlapSeconds(span, pause), 0);
-    return sum + Math.max(0, pause.durationSeconds - cut);
-  }, 0), 3);
-  pauseKeepRate = pauseTotalSeconds > 0 ? round(pauseKeptSeconds / pauseTotalSeconds, 3) : 1;
-
   const keepSpans = subtractSpans({ start: 0, end: deadline }, merged);
   const keptSeconds = round(keepSpans.reduce((sum, span) => sum + (span.end - span.start), 0));
   const humanSignalsKept = decisions.filter((decision) =>
@@ -1757,6 +1795,8 @@ export function applyTalkSelection(
 
   const spanSeconds = round(spans.reduce((sum, span) => sum + (span.end - span.start), 0), 3);
   /** 选段后成片长度变了：基础计划里按"整片保留量"算的目标提示必须作废重算，否则回执自相矛盾 */
+  // 返修按选段回读恢复记录，不能要求已被整句剔除的气口仍出现在成片里。
+  const scopedDecisions = plan.decisions.filter(d => d.reason !== "human-floor-keep" || inSpans((d.start + d.end) / 2));
   const staleTargetNotes = plan.notes.filter((note) => /高于目标|低于目标/u.test(note));
   const targetSeconds = plan.options.targetDurationSeconds;
   const notes = [
@@ -1783,7 +1823,7 @@ export function applyTalkSelection(
   return {
     plan: {
       ...plan,
-      decisions: [...plan.decisions, ...selectionDecisions],
+      decisions: [...scopedDecisions, ...selectionDecisions],
       keepSpans,
       cutSpans,
       metrics: {
@@ -1797,7 +1837,7 @@ export function applyTalkSelection(
         removedSeconds: round(deadline - keptSeconds, 3),
         keptSeconds,
         decisions: {
-          keep: plan.decisions.filter((decision) => decision.action === "keep").length,
+          keep: scopedDecisions.filter((decision) => decision.action === "keep").length,
           cut: plan.decisions.filter((decision) => decision.action === "cut").length + selectionDecisions.length,
           trim: plan.decisions.filter((decision) => decision.action === "trim").length,
         },
@@ -1904,67 +1944,66 @@ export interface TalkSegmentDraft {
 }
 
 type TalkPiece = { start: number; end: number; sentenceIds: string[]; text: string };
+type SentenceWord = TalkWord & { sentenceId: string };
 
-/**
- * 把超长片段按**词边界**拆小（本机生产补丁，2026-10-11）。
- *
- * 为什么必须有：口播字幕规则是"一屏 ≤2 行 × 12 字（≤24 字）"，但 ASR 的一句话常常 40+ 字，
- * 且同一保留区间里没有别的切点——旧实现只能把 42 字压进一屏（实测 44 条字幕里 19 条 4 行），
- * 或者靠"每 12 字硬切"断行（把 "AI"、"skill" 从词中间切开）。这里在片段层按词边界分段，
- * 让每个字幕段天然 ≤ maxChars；断行交给 `splitTalkCaptionLines` 的词边界折行。
- */
-function splitOversizedPieces(pieces: TalkPiece[], words: TalkWord[], maxChars: number): TalkPiece[] {
-  const output: TalkPiece[] = [];
-  for (const piece of pieces) {
-    if (textLength(piece.text) <= maxChars) {
-      output.push({ ...piece });
-      continue;
-    }
-    const scoped = words.filter((word) => word.start >= piece.start - 0.02 && word.end <= piece.end + 0.02);
-    if (scoped.length === 0) {
-      output.push({ ...piece });
-      continue;
-    }
-    const chunks: TalkWord[][] = [];
-    let current: TalkWord[] = [];
-    let chars = 0;
-    for (const word of scoped) {
-      const next = chars + textLength(word.text);
-      if (current.length > 0 && next > maxChars) {
-        chunks.push(current);
-        current = [];
-        chars = 0;
-      }
-      current.push(word);
-      chars += textLength(word.text);
-    }
-    if (current.length > 0) chunks.push(current);
-    const subPieces: TalkPiece[] = chunks.map((chunk) => ({
-      start: round(chunk[0]!.start),
-      end: round(chunk[chunk.length - 1]!.end),
-      sentenceIds: [...piece.sentenceIds],
-      text: chunk.map((word) => word.text).join(""),
-    }));
-    /** 过短的尾块并入前一块（单段 0.4s 是时间轴硬闸）：宁可这一块多几个字，也不要 0.2s 的碎片。 */
-    const normalized: TalkPiece[] = [];
-    for (const sub of subPieces) {
-      const last = normalized[normalized.length - 1];
-      if (last && sub.end - sub.start < 0.4) {
-        last.end = sub.end;
-        last.text += sub.text;
-        continue;
-      }
-      normalized.push(sub);
-    }
-    output.push(...normalized);
-  }
-  return output;
+/** 分词引擎有时把一个型号或小数按字符标时。字幕层统一处理，原稿和剪取台账不变。 */
+function joinsLatinToken(left: string, right: string): boolean {
+  return /[0-9０-９A-Za-z.]$/u.test(left) && /^[0-9０-９A-Za-z.]/u.test(right);
 }
 
 /**
- * 把保留区间切成"可执行的段"：按句边界切分（每段 1..n 句，≤ maxSegmentSeconds）。
- * 两个理由：① 字幕与段时间对齐；② 相邻段交替 punch-in 需要足够的段数。
+ * 只在一个连续保留区间内切屏。共用相邻屏的源时间边界，气口随上一屏走。
+ * 由尾向前挑选词界，兼顾原句、停顿和可读时间，避免贪心切满 24 字后只剩一个字。
+ * 候选长度受一屏字数约束，内存仅随词数线性增长。
  */
+function splitOversizedPieces(
+  span: { start: number; end: number }, words: SentenceWord[], maxChars: number, maxSeconds: number,
+): TalkPiece[] {
+  if (!words.length) throw new Error(`保留区间 ${span.start}–${span.end}s 无词，不能跨删除区间合并`);
+  const boundary = (i: number) => i === 0 ? span.start : i === words.length ? span.end : round(words[i]!.start);
+  const cost = Array<number>(words.length + 1).fill(Infinity);
+  const next = new Map<number, number>();
+  cost[words.length] = 0;
+  for (let i = words.length - 1; i >= 0; i--) {
+    let chars = 0;
+    for (let j = i + 1; j <= words.length; j++) {
+      const last = words[j - 1]!;
+      chars += textLength(last.text);
+      if (chars > maxChars && j > i + 1) break;
+      const duration = round(boundary(j) - boundary(i));
+      const following = words[j];
+      if (!chars || !Number.isFinite(cost[j]) || (following && round(last.end) > round(following.start))) continue;
+      const gap = following ? round(following.start - last.end) : 0;
+      const inSentence = following && following.sentenceId === last.sentenceId;
+      // 连续镜头内换屏不制造跳切。真气口优先，次选完整句末，最后才按屏宽断开。
+      const splitCost = !following || gap >= TALK_DEFAULTS.pauseBreathSeconds ? 0
+        : inSentence && joinsLatinToken(last.text, following.text) ? 10 : inSentence ? 1 : 0.2;
+      const score = cost[j]! + 1 + splitCost + (chars / maxChars) ** 2
+        + (duration < TALK_DEFAULTS.minSegmentSeconds ? 1000 : 0)
+        + (chars > maxChars ? 1000 : 0)
+        + (duration > maxSeconds ? 100 + duration - maxSeconds : 0);
+      if (score < cost[i]!) {
+        cost[i] = score;
+        next.set(i, j);
+      }
+    }
+  }
+  const pieces: TalkPiece[] = [];
+  for (let i = 0; i < words.length;) {
+    const j = next.get(i);
+    if (j === undefined) throw new Error(`保留区间 ${span.start}–${span.end}s 无法按词界分屏，请复核词时间戳`);
+    const slice = words.slice(i, j);
+    pieces.push({
+      start: boundary(i), end: boundary(j),
+      sentenceIds: [...new Set(slice.map(word => word.sentenceId))],
+      text: slice.map(word => word.text).join(""),
+    });
+    i = j;
+  }
+  return pieces;
+}
+
+/** 每个保留区间独立分屏，推近仅用于相邻保留区间间的真实跳切。 */
 export function draftTalkSegments(
   sentences: TalkSentence[],
   analysis: TalkAnalysis,
@@ -1982,178 +2021,25 @@ export function draftTalkSegments(
   const punchIn = options.punchIn ?? plan.options.punchIn;
   const scales = options.punchInScales ?? [1.0, 1.12];
   const drafts: TalkSegmentDraft[] = [];
+  const words = sentences.flatMap(sentence => sentence.words.map(word => ({ ...word, sentenceId: sentence.id })))
+    .sort((a, b) => a.start - b.start);
+  const blockBySentence = new Map(analysis.blocks.flatMap(block => block.sentenceIds.map(id => [id, block.id] as const)));
+  let cursor = 0;
   for (const span of plan.keepSpans) {
-    /**
-     * 段边界必须落在**保留区间的边界**上，且段的并集必须精确等于保留区间：
-     *   · 口播经常在一句话中间删掉语气词/卡壳，按整句回退会把删掉的半句又剪回片子里；
-     *   · 保留区间里也有"句间停顿"（换气），它不属于任何句子——如果只按句子做交集，
-     *     这些秒数会凭空消失，成片时长与决策回执对不上（实测偏差 11.9%）。
-     * 做法：把保留区间按"句子边界 + 区间端点"切成小格，空格（停顿）归到相邻句子的段里，
-     * 再按"同句合并 + 碎片并入 + 时长/字数上限"分组。
-     */
-    const boundaries = new Set<number>([round(span.start), round(span.end)]);
-    for (const sentence of sentences) {
-      if (sentence.end <= span.start + 0.01 || sentence.start >= span.end - 0.01) continue;
-      boundaries.add(round(Math.max(span.start, sentence.start)));
-      boundaries.add(round(Math.min(span.end, sentence.end)));
-    }
-    const sortedBoundaries = [...boundaries].sort((a, b) => a - b);
-    const cells: Array<{ start: number; end: number; sentenceIds: string[]; text: string }> = [];
-    for (let index = 1; index < sortedBoundaries.length; index += 1) {
-      const start = sortedBoundaries[index - 1]!;
-      const end = sortedBoundaries[index]!;
-      if (end - start <= 0.01) continue;
-      /** 与这一格相交的句子；纯停顿格（无交集）归给"紧邻的前一句"，没有前一句则归后一句。 */
-      const overlapping = sentences.filter((sentence) => sentence.end > start + 0.01 && sentence.start < end - 0.01);
-      const previous = [...sentences].reverse().find((sentence) => sentence.end <= start + 0.01);
-      const next = sentences.find((sentence) => sentence.start >= end - 0.01);
-      const owner = overlapping.length > 0 ? overlapping[0]! : previous ?? next;
-      const text = owner
-        ? owner.words
-          .filter((word) => word.start >= start - 0.02 && word.end <= end + 0.02)
-          .map((word) => word.text)
-          .join("")
-        : "";
-      cells.push({
-        start: round(start),
-        end: round(end),
-        sentenceIds: overlapping.map((sentence) => sentence.id),
-        text,
-      });
-    }
-    /** 同一句的相邻格合并（句子 + 它的句末停顿 = 一段），空格合并到邻段。 */
-    const glued: typeof cells = [];
-    for (const cell of cells) {
-      const last = glued[glued.length - 1];
-      const sameSentence = last
-        && JSON.stringify(last.sentenceIds) === JSON.stringify(cell.sentenceIds)
-        && cell.sentenceIds.length > 0;
-      if (sameSentence) {
-        last.end = cell.end;
-        continue;
-      }
-      if (last && cell.sentenceIds.length === 0) {
-        last.end = cell.end;
-        continue;
-      }
-      glued.push({ ...cell });
-    }
-  /**
-   * 先按**词边界**切开超长片段（>maxSegmentChars）。
-   * 为什么必须切：字幕上限是一屏 24 字，而 ASR 句子在无气口时可达 42 字；
-   * 不切的话，talk-cut 自己产出的时间轴会被自己的字幕硬闸（>24 字 / >2 行）拒绝。
-   * 切点落在词边界，保持"不切词、不残句"（保留区间不变，切的是段不是内容）。
-   */
-  const allWords = flattenTalkWords(sentences);
-  const splitLongPiece = (piece: (typeof glued)[number]): typeof glued => {
-    if (textLength(piece.text) <= maxSegmentChars) return [piece];
-    const words = allWords.filter((word) => word.start >= piece.start - 0.02 && word.end <= piece.end + 0.02);
-    if (words.length < 2) return [piece];
-    const out: typeof glued = [];
-    let current: (typeof glued)[number] | null = null;
-    for (const word of words) {
-      const wordChars = textLength(word.text);
-      if (current && textLength(current.text) + wordChars > maxSegmentChars) {
-        out.push(current);
-        current = null;
-      }
-      if (!current) {
-        current = { start: round(word.start), end: round(word.end), sentenceIds: [...piece.sentenceIds], text: word.text };
-      } else {
-        current.end = round(word.end);
-        current.text += word.text;
-      }
-    }
-    if (current) out.push(current);
-    return out.length > 0 ? out : [piece];
-  };
-  const pieces = glued.flatMap(splitLongPiece);
-  /**
-   * 碎片并入相邻段：阈值与时间轴硬闸（0.4s）对齐。
-   * 旧阈值 0.3 会漏下 0.3–0.39s 的"合法碎片"，被 validateEditTimeline 直接判硬失败——
-   * 实测一句话"就是"（0.3s）就让整条口播链路 ok:false。
-   */
-  const minSegment = TALK_DEFAULTS.minSegmentSeconds;
-  const merged: typeof pieces = [];
-  for (const piece of pieces) {
-    const last = merged[merged.length - 1];
-    /** 纯停顿碎片（无文字）也要并入相邻段：单独成段 = 无字幕段，口播口径不允许。 */
-    if (last && (piece.end - piece.start < minSegment || textLength(piece.text) === 0)) {
-      last.end = piece.end;
-      last.sentenceIds = [...new Set([...last.sentenceIds, ...piece.sentenceIds])];
-      last.text += piece.text;
-      continue;
-    }
-    merged.push({ ...piece });
-  }
-  /**
-   * 片头留白不能单独成段：它是"纯停顿"（没有词），单独成段会产出**无字幕段**，
-   * 与口播"每段都有字幕（跟着说话出字）"的硬口径冲突（实测：片头 0.4s 留白让整条链路 ok:false）。
-   * 处理：把片头留白并入第一段正式语料，保留呼吸感，同时保证每段都有台词。
-   */
-  const headIsSilence = merged.length > 1 && textLength(merged[0]!.text) === 0;
-  if (merged.length > 1 && (merged[0]!.end - merged[0]!.start < minSegment || headIsSilence)) {
-    const head = merged.shift()!;
-    merged[0]!.start = head.start;
-    merged[0]!.sentenceIds = [...new Set([...head.sentenceIds, ...merged[0]!.sentenceIds])];
-    merged[0]!.text = head.text + merged[0]!.text;
-  }
-    /**
-     * 超长片段先按词边界拆小，再按上限分组（本机补丁：一屏 ≤2 行 ×12 字，24 字没有 12/12 词边界时会落第三行）。
-     */
-    const sized = splitOversizedPieces(merged, flattenTalkWords(sentences), Math.max(8, maxSegmentChars - 2));
-    let current: typeof pieces = [];
-    const flush = () => {
-      if (current.length === 0) return;
-      const start = current[0]!.start;
-      const end = current[current.length - 1]!.end;
-      const sentenceIds = [...new Set(current.flatMap((piece) => piece.sentenceIds))];
-      const blockId = analysis.blocks.find((block) => block.sentenceIds.includes(sentenceIds[0]!))?.id ?? null;
+    while (cursor < words.length && round(words[cursor]!.start) < span.start) cursor++;
+    const from = cursor;
+    while (cursor < words.length && round(words[cursor]!.end) <= span.end) cursor++;
+    const pieces = splitOversizedPieces(span, words.slice(from, cursor), maxSegmentChars, maxSegmentSeconds);
+    for (const piece of pieces) {
       drafts.push({
-        segmentId: `talk-${String(drafts.length + 1).padStart(3, "0")}`,
-        start: round(start),
-        end: round(end),
-        text: current.map((piece) => piece.text).join(""),
-        sentenceIds,
-        blockId,
-        jumpCut: false,
-        punchIn: null,
+        ...piece, segmentId: `talk-${String(drafts.length + 1).padStart(3, "0")}`,
+        blockId: blockBySentence.get(piece.sentenceIds[0]!) ?? null,
+        jumpCut: false, punchIn: null,
       });
-      current = [];
-    };
-    for (const piece of sized) {
-      const nextChars = current.reduce((sum, entry) => sum + textLength(entry.text), 0) + textLength(piece.text);
-      if (current.length > 0 && (piece.end - current[0]!.start > maxSegmentSeconds || nextChars > maxSegmentChars)) flush();
-      current.push(piece);
     }
-  flush();
-}
-/**
- * 跨保留区间的"纯留白段"收口：片头留白（0→第一句）是独立保留区间，上一节的合并只在区间内生效，
- * 必须在这里并入相邻的正式语料段——否则会产出无字幕段，被口播字幕硬闸拒绝（实测 ok:false）。
- */
-for (let index = drafts.length - 1; index >= 0; index -= 1) {
-  const draft = drafts[index]!;
-  if (textLength(draft.text) > 0) continue;
-  if (index > 0) {
-    const previous = drafts[index - 1]!;
-    previous.end = draft.end;
-    previous.sentenceIds = [...new Set([...previous.sentenceIds, ...draft.sentenceIds])];
-    previous.text += draft.text;
-  } else if (drafts.length > 1) {
-    const next = drafts[index + 1]!;
-    next.start = draft.start;
-    next.sentenceIds = [...new Set([...draft.sentenceIds, ...next.sentenceIds])];
-    next.text = draft.text + next.text;
   }
-  drafts.splice(index, 1);
-}
-/** 合并后重排段号：段号是字幕与返修定位的引用键，必须连续。 */
-drafts.forEach((draft, index) => {
-  draft.segmentId = `talk-${String(index + 1).padStart(3, "0")}`;
-});
-/**
-* 跳切判定 + punch-in 遮盖：同源相邻段之间只要源轨有空档就是跳切。
+  /**
+   * 跳切判定 + punch-in 遮盖：同源相邻段之间只要源轨有空档就是跳切。
    *
    * 遮盖纪律：**每一处跳切边界都必须让景别发生变化**——直接把"上一段的景别"翻到另一档
    * （1.0 ↔ 1.12），而不是简单地"隔一个跳切推一次"；后者遇到"连续段 1.0 + 跳切段 1.0"
@@ -2224,20 +2110,18 @@ export function buildTalkCaptions(
 ): { cues: TalkCaptionCue[]; totalDurationSeconds: number; videoTitle: string } {
   const maxLineChars = options.maxLineChars ?? 12;
   let cursor = 0;
+  const sentenceById = new Map(sentences.map(sentence => [sentence.id, sentence]));
   const cues: TalkCaptionCue[] = drafts.map((draft) => {
     const duration = draft.end - draft.start;
     const masterStart = round(cursor);
     cursor = round(cursor + duration);
-    const words = sentences
-      .filter((sentence) => draft.sentenceIds.includes(sentence.id))
-      .flatMap((sentence) => sentence.words)
-      .filter((word) => word.start >= draft.start - 0.02 && word.end <= draft.end + 0.02);
-  const raw = words.length > 0 ? words.map((word) => word.text).join("") : draft.text;
-  const text = raw.replace(/\s+/gu, "");
-  /** 词边界优先断行（不把「特别」切成「特/别」）；词分布不允许时退回字符均分。 */
-  const lines = words.length > 0
-    ? splitTalkCaptionLinesByWords(words, maxLineChars, 2)
-    : splitTalkCaptionLines(text, maxLineChars, 2);
+    const words = draft.sentenceIds.flatMap(id => sentenceById.get(id)?.words ?? [])
+      .filter(word => round(word.start) >= draft.start && round(word.end) <= draft.end);
+    const raw = words.length > 0 ? words.map((word) => word.text).join("") : draft.text;
+    const text = raw.replace(/\s+/gu, "");
+    const lines = words.length > 0
+      ? splitTalkCaptionLinesByWords(words, maxLineChars, 2)
+      : splitTalkCaptionLines(text, maxLineChars, 2);
     const emphasis = [...new Set(text.match(EMPHASIS_PATTERN) ?? [])];
     return {
       segmentId: draft.segmentId,
@@ -2280,12 +2164,30 @@ export function splitTalkCaptionLinesByWords(
   maxLineChars = 12,
   maxLines = 2,
 ): string[] {
-  const tokens = words.map((word) => normalizeTalkText(word.text)).filter((text) => text.length > 0);
+  const grouped: string[] = [];
+  for (const { text } of words) {
+    const previous = grouped[grouped.length - 1];
+    if (previous && joinsLatinToken(previous, text)) grouped[grouped.length - 1] += text;
+    else grouped.push(text);
+  }
+  const tokens = grouped.map(normalizeTalkText).filter(Boolean);
   const total = tokens.reduce((sum, token) => sum + [...token].length, 0);
   if (total === 0) return [""];
   if (total <= maxLineChars) return [tokens.join("")];
   const lineCount = Math.min(maxLines, Math.max(1, Math.ceil(total / maxLineChars)));
   const target = Math.ceil(total / lineCount);
+  if (lineCount === 2) {
+    let split = 0, width = 0, best = Infinity;
+    for (let i = 0; i < tokens.length - 1; i++) {
+      width += [...tokens[i]!].length;
+      if (width > maxLineChars) break;
+      if (total - width > maxLineChars || Math.abs(width - target) >= best) continue;
+      best = Math.abs(width - target);
+      split = i + 1;
+    }
+    if (split) return [tokens.slice(0, split).join(""), tokens.slice(split).join("")];
+    return splitTalkCaptionLines(tokens.join(""), maxLineChars, maxLines);
+  }
   const lines: string[] = [];
   let current = "";
   for (const token of tokens) {
@@ -2329,6 +2231,7 @@ export function buildTalkTimeline(
   const segments: Array<import("./timeline.js").EditTimelineSegment> = drafts.map((draft, index) => {
     const cue = captions.cues[index]!;
     const previous = drafts[index - 1];
+    const masking = draft.punchIn ? "已用推近遮盖" : previous?.punchIn ? "恢复原景别遮盖" : "未遮盖（需人工确认）";
     return {
       seq: index,
       segmentId: draft.segmentId,
@@ -2339,7 +2242,7 @@ export function buildTalkTimeline(
       durationSeconds: round(draft.end - draft.start),
       speed: 1,
       motive: draft.jumpCut
-        ? `口播跳切：删除停顿/语气词后压缩 ${round(draft.start - (previous?.end ?? draft.start))}s，${draft.punchIn ? "已用推近遮盖" : "未遮盖（需人工确认）"}`
+        ? `口播跳切：删除停顿/语气词后压缩 ${round(draft.start - (previous?.end ?? draft.start))}s，${masking}`
         : "口播连续段：保持原语气与节奏",
       transitionIn: { type: "cut", durationSeconds: 0, params: draft.punchIn ? { punchIn: draft.punchIn.scale } : null },
       audio: { mode: "original", gainDb: 0, note: "保留现场原声：口播的声音质地就是信任感" },
@@ -2421,22 +2324,46 @@ export function validateTalkCut(input: {
   const fixes: TalkFix[] = [];
   const words = flattenTalkWords(sentences);
 
+  // 不允许只验已有字幕。主轨连续、源轨完整覆盖保留区间、两轨同速缺一不可。
+  let spanIndex = 0, masterCursor = 0;
+  let sourceCursor = plan.keepSpans[0]?.start;
+  const seen = new Set<string>();
+  const coverage = captions.cues.length > 0 && captions.cues.every(cue => {
+    const span = plan.keepSpans[spanIndex];
+    if (!span || seen.has(cue.segmentId) || cue.sourceStart !== sourceCursor || cue.sourceEnd > span.end
+      || !(cue.sourceEnd > cue.sourceStart) || cue.masterStart !== masterCursor) return false;
+    seen.add(cue.segmentId);
+    masterCursor = round(masterCursor + (cue.sourceEnd - cue.sourceStart));
+    sourceCursor = cue.sourceEnd === span.end ? plan.keepSpans[++spanIndex]?.start : cue.sourceEnd;
+    return cue.masterEnd === masterCursor;
+  }) && spanIndex === plan.keepSpans.length && masterCursor === round(plan.metrics.keptSeconds);
+  checks.push({
+    id: "caption.coverage", pass: coverage, hard: true,
+    detail: coverage ? "主轨时间与保留区间逐段对齐" : "字幕源区间或主轨时间与保留区间不一致",
+  });
+  if (!coverage) fixes.push({ decisionId: "captions", field: "cues", action: "按保留区间重建时间轴及字幕", severity: "hard" });
+
   /** ① 逐字一致：每条字幕必须等于该段保留词的逐字拼接（不许多字、不许少字、不许润色） */
   for (const cue of captions.cues) {
     const expected = words
-      .filter((word) => word.start >= cue.sourceStart - 0.02 && word.end <= cue.sourceEnd + 0.02)
+      .filter(word => round(word.start) >= cue.sourceStart && round(word.end) <= cue.sourceEnd)
       .map((word) => word.text)
       .join("")
       .replace(/\s+/gu, "");
     const actual = normalizeTalkText(cue.text);
-    const pass = normalizeTalkText(expected) === actual && actual.length > 0;
+    const clipped = words.some(word =>
+      (round(word.start) < cue.sourceStart && round(word.end) > cue.sourceStart)
+      || (round(word.start) < cue.sourceEnd && round(word.end) > cue.sourceEnd));
+    const pass = !clipped && normalizeTalkText(expected) === actual && actual.length > 0
+      && normalizeTalkText(cue.lines.join("")) === actual;
     checks.push({
       id: `caption.verbatim:${cue.segmentId}`,
       pass,
       hard: true,
       detail: pass
         ? `${cue.segmentId} 字幕与逐字稿逐字一致（${actual.length} 字）`
-        : `${cue.segmentId} 字幕与逐字稿不一致：稿=「${expected}」字幕=「${actual}」`,
+        : clipped ? `${cue.segmentId} 字幕切点落在词内，请回到完整词界`
+        : `${cue.segmentId} 字幕与逐字稿不一致：稿=「${expected}」字幕=「${actual}」展示=「${cue.lines.join("")}」`,
     });
     if (!pass) {
       fixes.push({ decisionId: cue.segmentId, field: "subtitle_text", action: "字幕改回逐字稿原文（要改写必须先取得改写授权）", severity: "hard" });
@@ -2446,7 +2373,7 @@ export function validateTalkCut(input: {
   /** ② 删除边界：不得切进词内（容差 30ms） */
   let boundaryFailures = 0;
   for (const [index, cut] of plan.cutSpans.entries()) {
-    const startAligned = words.some((word) => Math.abs(word.start - cut.start) <= 0.03 || Math.abs(word.end - cut.start) <= 0.03)
+    const startAligned = cut.start === 0 || words.some((word) => Math.abs(word.start - cut.start) <= 0.03 || Math.abs(word.end - cut.start) <= 0.03)
       || analysis.pauses.some((pause) => cut.start >= pause.start - 0.03 && cut.start <= pause.end + 0.03);
     const endAligned = words.some((word) => Math.abs(word.start - cut.end) <= 0.03 || Math.abs(word.end - cut.end) <= 0.03)
       || analysis.pauses.some((pause) => cut.end >= pause.start - 0.03 && cut.end <= pause.end + 0.03);
@@ -2535,13 +2462,14 @@ export function validateTalkCut(input: {
     hard: false,
     detail: `平滑风险 ${plan.metrics.smoothingRisk}（阈值 ${TALK_DEFAULTS.smoothingRiskWarn}）`,
   });
+  const jumps = plan.keepSpans.filter((span, i) => i > 0 && span.start > plan.keepSpans[i - 1]!.end + 0.02).length;
   checks.push({
     id: "talk.punchInCoverage",
-    pass: plan.options.punchIn === "alternate" || plan.cutSpans.length === 0,
+    pass: plan.options.punchIn === "alternate" || jumps === 0,
     hard: false,
     detail: plan.options.punchIn === "alternate"
-      ? `跳切 ${plan.cutSpans.length} 处，全部纳入交替推近遮盖计划`
-      : `跳切 ${plan.cutSpans.length} 处且未启用推近遮盖：同机位密集跳切观感会"跳帧"`,
+      ? `跳切 ${jumps} 处，纳入交替推近遮盖计划`
+      : `跳切 ${jumps} 处且未启用推近遮盖：同机位密集跳切观感会"跳帧"`,
   });
   /**
    * 字幕长度口径：竖屏口播一屏最多两行（每行 12 字），所以"超长"的判定是

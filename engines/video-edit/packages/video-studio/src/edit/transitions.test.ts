@@ -91,6 +91,23 @@ describe("edit/transitions：目录与代码表一致性（单一事实源）", 
 });
 
 describe("edit/transitions：转场计划判定", () => {
+  it.each(["cut", "match_cut", "jump_cut"] as const)("跨组显式 %s 不能被 auto 或 params.xfade 抹去", (type) => {
+    const plan = planTransitions({
+      segments: [
+        segment({ segmentId: "s1" }),
+        segment({ segmentId: "s2", groupId: "场景2", transitionIn: { type, params: { xfade: "fade" } } }),
+        segment({ segmentId: "s3", groupId: "场景3", transitionIn: { type } }),
+        segment({ segmentId: "s4", groupId: "场景4" }),
+      ],
+      mode: "auto",
+      pack: "vlog",
+    });
+    expect(plan.cuts.map((cut) => cut.cutIndex)).toEqual([3]);
+    expect(plan.hardCuts).toBe(2);
+    expect(plan.expectedOutputDurationSeconds).toBe(15.75);
+    expect(Object.keys(planToPerCut(plan))).toEqual(["s4"]);
+  });
+
   it("hard 模式：全硬切、零转场，且如实给出提示", () => {
     const plan = planTransitions({
       segments: [segment({ segmentId: "s1" }), segment({ segmentId: "s2", transitionIn: { type: "dissolve", durationSeconds: 0.6 } })],

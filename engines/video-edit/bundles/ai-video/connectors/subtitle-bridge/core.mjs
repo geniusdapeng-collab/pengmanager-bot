@@ -462,8 +462,13 @@ export function recommendSize({ scene, resolution, font, catalog = loadFontCatal
   const orientationKey = resolution[1] > resolution[0] ? "portrait" : resolution[1] < resolution[0] ? "landscape" : "square";
   const orientationScale = Number(rules.orientation?.[orientationKey] ?? 1);
   const raw = short * ratio * tierScale * orientationScale * adjust * multiplier;
-  const minPx = Number(rules.minPx?.[scene] ?? 0);
-  const maxPx = Math.max(minPx, Math.round(short * Number(rules.maxRatio?.[scene] ?? 1)));
+  const preferredMinPx = Number(rules.minPx?.[scene] ?? 0);
+  const limit = short * Number(rules.maxRatio?.[scene] ?? 1);
+  // 小画幅下字幕、弹幕的固定下限可能超出短边比例上限。取能放下的最大整数字号，
+  // 让实际样式、选型依据与版式复检一致。正常画幅和其他场景沿用原夹取规则。
+  const constrained = (scene === "字幕" || scene === "弹幕") && preferredMinPx > limit;
+  const minPx = constrained ? Math.max(1, Math.floor(limit)) : preferredMinPx;
+  const maxPx = constrained ? minPx : Math.max(minPx, Math.round(limit));
   const size = Math.min(Math.max(Math.round(raw), Math.round(minPx)), maxPx);
   return {
     sizePx: size,
@@ -2128,8 +2133,14 @@ async function prepareDanmakuOverlay({
   const platformKey = platform ?? brief.平台 ?? "默认";
   const { key: layoutKey, layout } = layoutFor(platformKey, catalog);
   const resolution = [probe.displayWidth ?? probe.width, probe.displayHeight ?? probe.height];
-  const selection = selectFonts({ brief, scene: "弹幕", top: 1, catalog, fontsDir, resolution });
-  const pick = selection.top.find((item) => item.installed !== false) ?? selection.top[0];
+  const fixed = trimming.kept.some(item => item.mode === "bottom" || item.mode === "top");
+  const selection = selectFonts({ brief, scene: "弹幕", top: fixed ? catalog.fonts.length : 1, catalog, fontsDir, resolution });
+  const available = selection.top.filter(item => item.installed !== false);
+  // 某些可变字体的默认实例为 Thin。固定排字优先选择同语言、已安装的常规字重，账号锁定优先。
+  const legible = fixed && !selection.pinned
+    ? available.find(item => !/\b(?:thin|extra[ -]?light|hairline)\b/i.test(item.fontFullname))
+    : null;
+  const pick = legible ?? available[0] ?? selection.top[0];
   if (!pick) throw new SubtitleError("弹幕场景没有可用字体", "font_not_found", false);
   const size = pick.size.sizePx;
   const targets = loadRecipes().targets;

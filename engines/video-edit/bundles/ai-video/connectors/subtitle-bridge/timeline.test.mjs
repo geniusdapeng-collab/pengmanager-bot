@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import {
-  fontsRoot, loadFontCatalog, parseAssEvents, parseSrt, renderDanmaku, renderKaraoke,
+  checkFontSize, fontsRoot, loadFontCatalog, loadRecipes, recommendSize, parseAssEvents, parseSrt, renderDanmaku, renderKaraoke,
   renderSticker, renderTitle, renderWithSubtitles, softMux, srtSecondsToAss,
   callTool, escapeAssText, escapePersistentSubtitleText, exportSidecars, persistentSubtitleClock, plan, validatePersistentSubtitleText,
 } from "./core.mjs";
@@ -22,6 +22,26 @@ const common = () => ({ input, bins, evidenceDir: path.join(root, "evidence"),
   fontsDir: fontsRoot(), catalog: loadFontCatalog(), brief: { 语言: "zh", 平台: "默认" } });
 const cue = (start = "0:00:00.10", end = "0:00:01.10", text = "真实字幕") => ({ start, end, text });
 const outputFor = name => path.join(root, `${name}.mp4`);
+
+test("talking-head subtitles and danmaku keep their ratio cap when a fixed minimum exceeds the canvas", () => {
+  const catalog = loadFontCatalog(), targets = loadRecipes().targets;
+  const font = catalog.fonts.find(item => item.id === "noto-sans-sc-variable");
+  for (const [scene, low, hd] of [["字幕", 27, 54], ["弹幕", 25, 45]]) {
+    for (const [resolution, expected] of [[[360, 640], low], [[640, 360], low], [[720, 1280], hd]]) {
+      const { sizePx, rule } = recommendSize({ scene, resolution, font, catalog, platform: "视频号" });
+      assert.equal(sizePx, expected);
+      assert.ok(rule.minPx <= sizePx && sizePx <= rule.maxPx);
+      assert.equal(checkFontSize({ scene, sizePx, resolution, targets }).ok, true);
+    }
+    for (let short = 240; short <= 450; short++) {
+      const resolution = [short, 640];
+      const { sizePx } = recommendSize({ scene, resolution, font, catalog, platform: "视频号" });
+      assert.ok(sizePx <= short * catalog.size_policy.resolution_rules.maxRatio[scene]);
+      assert.equal(checkFontSize({ scene, sizePx, resolution, targets }).ok, true);
+    }
+  }
+  assert.equal(checkFontSize({ scene: "字幕", sizePx: 34, resolution: [360, 640], targets }).ok, false);
+});
 
 async function rotatedSource(output) {
   const options = execFileSync(bins.ffmpeg, ["-hide_banner", "-h", "full"], { encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
@@ -247,6 +267,7 @@ mediaTest("rotated source metadata uses display axes for actual subtitle and dan
   for(const mode of ["subtitle","danmaku"]){
     const output=outputFor(`rotated-${mode}`),request={...common(),input:rotated,output};
     const report=mode==="subtitle"?await renderWithSubtitles({...request,cues:[cue()]}):await renderDanmaku({...request,items:[{at:0.1,text:"旋转弹幕",mode:"top"}]});
+    if (mode === "subtitle") assert.equal(report.checks.layout_ok, true);
     assert.equal(report.checks.resolution_preserved,true);const rendered=await probeMedia(output,{bins});
     assert.deepEqual([rendered.width,rendered.height],[360,640]);assert.equal(sha(rotated),before);
     execFileSync(bins.ffmpeg,["-v","error","-xerror","-i",output,"-f","null","-"],{stdio:"pipe",timeout:30000});

@@ -45,6 +45,7 @@ import {
   describeReframePlan, describeTransitionPlan, planAssembly, planCoverMoment, planCoverMoments, planSegmentColor, planToPerCut, planTransitions,
   decideOutputResolution, resolveTimelineSourcePaths, validateEditTimeline, planClarity, type EditTimeline, type PostAnalysisDoc,
 } from "../../packages/video-studio/src/edit/index.js";
+import { writeEditReviews, type PostInspection } from "./lib/edit-film-review.mts";
 import { measureClipClarity } from "./lib/clarity-measure.mts";
 import { scanBestFrame } from "./lib/frame-scan.mts";
 import { DANMAKU_PUBLISH_NOTE, resolveBurnSubtitles } from "./lib/delivery-forms.mts";
@@ -1038,7 +1039,7 @@ const autoCoverPlan = explicitCoverAt
 
   const manifestPath = join(outDir, "delivery-manifest.json");
   const qa = await import("../../bundles/ai-video/connectors/post-bridge/quality-gate.mjs") as unknown as {
-    inspectDeliveryManifest: (options: Record<string, unknown>) => Promise<{ passed: boolean; checks: unknown[] }>;
+    inspectDeliveryManifest: (options: Record<string, unknown>) => Promise<PostInspection>;
     writePostQuality: (root: string, report: unknown) => Promise<Record<string, unknown>>;
     assertPostQuality: (report: unknown) => void;
   };
@@ -1135,8 +1136,12 @@ const autoCoverPlan = explicitCoverAt
   qa.assertPostQuality(finalQuality);
   writeFileSync(filmProjectPath, `${JSON.stringify(filmProject, null, 2)}\n`, "utf8");
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  const review = await writeEditReviews({ outDir: result.outDir, title, timeline, variants, quality: finalQuality,
+    subtitles: Boolean(subtitlePath), burned: burnSubtitles, danmaku: Boolean(danmakuRequest), ffmpeg: FFMPEG, ffprobe: FFPROBE });
+  for (const warning of review.warnings) console.warn(`⚠ ${warning}`);
   const summary = {
     ok: finalQuality.passed,
+    review,
     outDir,
     clips: shots.length, rhythm: { profile: rhythmProfile, status: rhythmReceipt.status, sourceReadOnlyVerified: true },
     variants: variants,
@@ -1239,6 +1244,7 @@ perVariant: coverMoments.map((moment, index) => ({
   } else {
     console.log(`✓ 正式后期完成：${shots.length} 段 → 母版 + ${variants.length} 个风格变体`);
     console.log(`  交付目录：${outDir}`);
+    for (const item of review.items) console.log(`  逐镜验片（${item.scope}） ${item.path}`);
     console.log(`  封面取帧：${(autoCover.ratio * 100).toFixed(1)}%（${autoCover.basis}${autoCover.keyframeId ? ` · ${autoCover.keyframeId}` : ""}）`);
     if (segmentColor) {
       const graded = segmentColorNotes.filter((entry) => entry.lut);

@@ -319,6 +319,7 @@ async function main() {
 main().catch((error) => {
   const code = error instanceof ColorError ? error.code : "engine_failed";
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${JSON.stringify({ ok: false, code, message, retryable: error instanceof ColorError ? error.retryable : false })}\n`);
+  process.stderr.write(`${JSON.stringify({ ok: false, code, message,
+    ...(error instanceof ColorError && error.subprocess ? { subprocess: error.subprocess } : {}), retryable: error instanceof ColorError ? error.retryable : false })}\n`);
   process.exit(code === "bad_request" || code === "bad_patch" ? 2 : 3);
 });
