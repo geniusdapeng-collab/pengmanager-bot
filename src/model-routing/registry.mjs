@@ -7,7 +7,7 @@ import {
 export const DEEPSEEK_FLASH_MODEL_ID = "deepseek-flash";
 export { DEEPSEEK_FLASH_CONTEXT_TOKENS, DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS, TOKENIZER_JSON_SHA256, TOKENIZER_SOURCE };
 export const DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com";
-export const TEXT_PRIMARY_REGISTRY_VERSION = "2026-11-03.1";
+export const TEXT_PRIMARY_REGISTRY_VERSION = "2026-12-14.1";
 
 const LEGACY_ALIASES = new Map([
   ["deepseek-v4-flash", DEEPSEEK_FLASH_MODEL_ID],
@@ -26,7 +26,7 @@ export const TEXT_PRIMARY_MODEL = Object.freeze({
   provider: "deepseek",
   protocol: "openai-chat",
   officialModelId: DEEPSEEK_FLASH_MODEL_ID,
-  release: "DeepSeek-V4.1-Flash-1017",
+  release: "DeepSeek-V4.1-Flash-1214",
   contextTokens: DEEPSEEK_FLASH_CONTEXT_TOKENS,
   maxOutputTokens: DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS,
   tokenizer: Object.freeze({

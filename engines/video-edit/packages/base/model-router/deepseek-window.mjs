@@ -1,4 +1,4 @@
-/** Offline prompt planning for the hosted DeepSeek-V4.1 Flash 1017 alias. */
+/** Offline prompt planning for the hosted DeepSeek-V4.1 Flash 1214 alias. */
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Tokenizer } from "tokenizers";
@@ -10,8 +10,8 @@ export const DEEPSEEK_MAX_IMAGES = 600;
 export const DEEPSEEK_REQUEST_BODY_LIMIT_BYTES = 48 * 1024 * 1024;
 export const DEEPSEEK_IMAGE_LIMIT_BYTES = 32 * 1024 * 1024;
 export const DEEPSEEK_TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b";
-export const DEEPSEEK_INPUT_TOKEN_BASIS = "deepseek-v4.1-1017-public-prompt-plus-host-margin/v1";
-export const DEEPSEEK_TOKENIZER_SOURCE = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json";
+export const DEEPSEEK_INPUT_TOKEN_BASIS = "deepseek-v4.1-1214-public-prompt-plus-host-margin/v1";
+export const DEEPSEEK_TOKENIZER_SOURCE = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json";
 
 const tokenizerFile = new URL("./assets/deepseek-v4-tokenizer.json", import.meta.url);
 let tokenizerPromise;
@@ -122,7 +122,7 @@ function imageBytes(uri) {
   return Math.floor(payload.length * 3 / 4) - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
 }
 
-/** Render the public 1017 OpenAI chat subset, keeping image transports outside the textual prompt. */
+/** Render the public 1214 OpenAI chat subset, keeping image transports outside the textual prompt. */
 export function renderDeepSeekPrompt({ messages, tools = [], responseFormat, thinking, reasoningEffort }) {
   const mode = thinking?.type ?? "enabled";
   const effort = reasoningEffort ?? "high";
