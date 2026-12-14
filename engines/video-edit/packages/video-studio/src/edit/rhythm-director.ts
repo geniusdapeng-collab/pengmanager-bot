@@ -16,10 +16,12 @@ export interface RhythmShotFacts {
 }
 export interface RhythmAnalysis {
   asset?: { sha256?: string; rights?: { status?: string; declaredUsage?: string[] } };
-  probe?: { speech?: { sentences?: Array<{start?:number;end?:number;text?:string}>; words?: Array<{start?:number;end?:number;text?:string}> } };
+  probe?: { speech?: { sentences?: Array<{start?:number;end?:number;text?:string}>; words?: Array<{start?:number;end?:number;text?:string}> };
+    onScreenText?: Array<{t?:number;texts?:string[]}> };
   shots?: Array<{ shotId?: string; inTimecode?: string; outTimecode?: string; confidence?: number;
     evidence?: Array<{ t?: number; why?: string | null }>; quality?: { usable?: boolean | null; score?: number | null };
-    content?: { speechText?: string | null; actions?: Array<{ start?: number | null; end?: number | null; what?: string }> };
+    content?: { speechText?: string | null; onScreenText?: string | null; coreMessage?: string | null;
+      actions?: Array<{ start?: number | null; end?: number | null; what?: string }> };
     editing?: { rhythm?: RhythmShotFacts } }>;
 }
 export interface RhythmStory {
@@ -125,10 +127,17 @@ function assertProtections(timeline: EditTimeline, protections: RhythmDirection[
     }
   }
 }
-interface Candidate { sourceId: string; shotId: string; range: SafeRhythmRange; eligibleFor: RhythmEnd[]; score: number; protections: ProtectedInterval[] }
-function gather(timeline: EditTimeline, analyses: RhythmAnalysis[]) {
+interface Candidate {
+  sourceId: string; shotId: string; range: SafeRhythmRange; eligibleFor: RhythmEnd[]; score: number;
+  protections: ProtectedInterval[]; message: string; readingSeconds: number; neededInBody: boolean;
+}
+// Local editorial default, not an assertion about the viewer's reading ability.
+const displayChars = (value: unknown) => text(value) ? [...value.replace(/[^\p{L}\p{N}]/gu,'')].length : 0;
+const displayCharsPerSecond = 6;
+function gather(timeline: Pick<EditTimeline,'sources'>, analyses: RhythmAnalysis[]) {
   const candidates: Candidate[] = [], protections: RhythmDirection['protections'] = [], reasons: string[] = [];
   for (const source of timeline.sources) {
+    const firstCandidate=candidates.length, firstProtection=protections.length;
     const matches = analyses.filter(a=>a.asset?.sha256===source.sha256);
     if (matches.length>1) fail('RHYTHM_DIRECTION_INPUT','同一素材存在多份理解结果：' + source.sourceId);
     const analysis = matches[0];
@@ -139,39 +148,61 @@ function gather(timeline: EditTimeline, analyses: RhythmAnalysis[]) {
     const sourceSpeech: ProtectedInterval[] = sentences.map(s=>({inSeconds:s.start!,outSeconds:s.end!,kind:'speech',reason:s.text||'完整台词'}));
     const wordProtections: ProtectedInterval[]=words.map(w=>({inSeconds:w.start!,outSeconds:w.end!,kind:'speech',reason:w.text||'完整词语'}));
     protections.push(...[...sourceSpeech,...wordProtections].map(p=>({...p,sourceId:source.sourceId,mustKeep:false})));
+    const observations=analysis.probe?.onScreenText??[];
+    if(!Array.isArray(observations)||observations.some(row=>!finite(row?.t)||row.t<0||!Array.isArray(row.texts)||row.texts.some(s=>!text(s)))) {
+      fail('RHYTHM_DIRECTION_INPUT','画面文字观测非法：'+source.sourceId);
+    }
     for (const shot of analysis.shots??[]) {
       const facts = shot.editing?.rhythm;
-      if (!facts) continue;
-      if (!text(shot.shotId) || !Array.isArray(facts.safeRanges) || !Array.isArray(facts.eligibleFor) || facts.eligibleFor.some(e=>!['opening','ending'].includes(e))) fail('RHYTHM_DIRECTION_INPUT','镜头节奏字段非法');
+      const actions=shot.content?.actions??[];
+      if(!Array.isArray(actions)||actions.some(a=>!a||typeof a!=='object'))fail('RHYTHM_DIRECTION_INPUT','动作字段非法：'+shot.shotId);
+      if(!facts&&!actions.some(a=>finite(a.start)&&finite(a.end)))continue;
       let shotIn: number, shotOut: number;
       try { shotIn=parseTimecode(shot.inTimecode!); shotOut=parseTimecode(shot.outTimecode!); } catch { fail('RHYTHM_DIRECTION_INPUT','镜头源时间码缺失或非法：'+shot.shotId); }
       const limit=source.durationSeconds??shotOut!;
       if (shotIn!>=shotOut! || shotOut!>limit+0.001) fail('RHYTHM_DIRECTION_INPUT','镜头越出素材：'+shot.shotId);
-      if (facts.doNotCut!==undefined&&!Array.isArray(facts.doNotCut)||facts.mustKeep!==undefined&&!Array.isArray(facts.mustKeep)) fail('RHYTHM_DIRECTION_INPUT','保护区间必须为数组');
-      const blocks=[...sourceSpeech.filter(p=>p.outSeconds>shotIn!&&p.inSeconds<shotOut!),...(facts.doNotCut??[]),...(facts.mustKeep??[])];
-      for(const range of blocks) if(!protectedValid(range,limit)) fail('RHYTHM_DIRECTION_INPUT','保护区间非法：'+shot.shotId);
-      // Existing transcript/action observations remain protective even if the added hint omits them.
-      const actions=shot.content?.actions??[];
-      const incompleteAction=actions.some(a=>!finite(a.start)||!finite(a.end)||a.end!<=a.start!);
-      for(const action of actions) if(finite(action.start)&&finite(action.end)&&action.end>action.start) {
+      // Timed actions protect the source independently of optional montage hints.
+      const incompleteAction=actions.some(a=>!finite(a.start)||!finite(a.end));
+      for(const action of actions) if(finite(action.start)&&finite(action.end)) {
+        const interval:ProtectedInterval={inSeconds:action.start,outSeconds:action.end,kind:'action',reason:action.what||'完整动作'};
+        if(!protectedValid(interval,limit))fail('RHYTHM_DIRECTION_INPUT','动作区间非法：'+shot.shotId);
         if(action.end<=shotIn!||action.start>=shotOut!)fail('RHYTHM_DIRECTION_INPUT','动作源时间必须与所属镜头相交：'+shot.shotId);
-        blocks.push({inSeconds:action.start,outSeconds:action.end,kind:'action',reason:action.what||'完整动作'});
+        protections.push({...interval,sourceId:source.sourceId,mustKeep:false});
       }
-      for(const range of blocks) if(!protectedValid(range,limit)) fail('RHYTHM_DIRECTION_INPUT','动作/语音区间越界：'+shot.shotId);
+      if(!facts)continue;
+      if (!text(shot.shotId) || !Array.isArray(facts.safeRanges) || !Array.isArray(facts.eligibleFor) || facts.eligibleFor.some(e=>!['opening','ending'].includes(e))) fail('RHYTHM_DIRECTION_INPUT','镜头节奏字段非法');
+      if (facts.doNotCut!==undefined&&!Array.isArray(facts.doNotCut)||facts.mustKeep!==undefined&&!Array.isArray(facts.mustKeep)) fail('RHYTHM_DIRECTION_INPUT','保护区间必须为数组');
+      const blocks=[...(facts.doNotCut??[]),...(facts.mustKeep??[])];
+      for(const range of blocks) if(!protectedValid(range,limit)) fail('RHYTHM_DIRECTION_INPUT','保护区间非法：'+shot.shotId);
       protections.push(...blocks.map(p=>({...p,sourceId:source.sourceId,mustKeep:(facts.mustKeep??[]).includes(p)})));
       const unboundedWords=words.some(w=>w.end!>shotIn!&&w.start!<shotOut!&&!sourceSpeech.some(p=>p.inSeconds<=w.start!&&p.outSeconds>=w.end!));
-      const voiceNeedsRange=text(shot.content?.speechText) && !blocks.some(p=>p.kind==='speech');
+      const voiceNeedsRange=text(shot.content?.speechText) && ![...blocks,...sourceSpeech].some(p=>p.kind==='speech'&&p.outSeconds>shotIn&&p.inSeconds<shotOut);
       if (facts.speechReviewed!==true || facts.actionReviewed!==true || incompleteAction || voiceNeedsRange || unboundedWords || !finite(shot.confidence)||shot.confidence<0.7
         || !shot.evidence?.some(e=>finite(e.t)&&e.t>=shotIn!&&e.t<=shotOut!) || shot.quality?.usable===false) {
         reasons.push(shot.shotId+' 的语音/动作/画面证据不足，不作快切候选'); continue;
       }
+      // A persistent sign seen in several frames is one card. Use its peak text load once.
+      let characters=displayChars(shot.content?.onScreenText);
+      for(const row of observations)if(row.t!>=shotIn&&row.t!<shotOut)characters=Math.max(characters,displayChars(row.texts!.join('')));
+      const readingSeconds=characters/displayCharsPerSecond;
+      if(characters)reasons.push(shot.shotId+' 画面文字 '+characters+' 字，快切至少留 '+round(readingSeconds)+'s');
+      const message=text(shot.content?.coreMessage)?shot.content.coreMessage.trim():'';
       for(const range of facts.safeRanges) {
         if(!intervalValid(range,limit)||range.inSeconds<shotIn!-0.001||range.outSeconds>shotOut!+0.001) fail('RHYTHM_DIRECTION_INPUT','安全区间超出镜头：'+shot.shotId);
-        candidates.push({sourceId:source.sourceId,shotId:shot.shotId,range,eligibleFor:facts.eligibleFor,score:finite(shot.quality?.score)?shot.quality.score:0.5,protections:blocks});
+        candidates.push({sourceId:source.sourceId,shotId:shot.shotId,range,eligibleFor:facts.eligibleFor,
+          score:finite(shot.quality?.score)?shot.quality.score:0.5,protections:[],message,readingSeconds,neededInBody:Boolean(facts.mustKeep?.length)});
+        if(candidates.length>1000)fail('RHYTHM_DIRECTION_INPUT','候选超过 1000 个，请按本片素材范围拆分');
       }
     }
+    // An action may be reported by a later shot and start in an earlier shot.
+    const local=protections.slice(firstProtection);
+    for(const candidate of candidates.slice(firstCandidate)){
+      const {range}=candidate;
+      const intersecting=local.filter(p=>p.outSeconds>range.inSeconds&&p.inSeconds<range.outSeconds);
+      candidate.protections=intersecting;
+      candidate.neededInBody ||= intersecting.some(p=>p.mustKeep);
+    }
   }
-  if(candidates.length>1000) fail('RHYTHM_DIRECTION_INPUT','候选超过 1000 个，请按本片素材范围拆分');
   return {candidates:candidates.sort((a,b)=>b.score-a.score||a.shotId.localeCompare(b.shotId)||a.range.inSeconds-b.range.inSeconds),protections,reasons};
 }
 function validateMusic(music: RhythmMusic | undefined): music is RhythmMusic {
@@ -179,6 +210,220 @@ function validateMusic(music: RhythmMusic | undefined): music is RhythmMusic {
     && finite(music.durationSeconds)&&music.durationSeconds>0 && Array.isArray(music.onsetTimesSeconds)&&music.onsetTimesSeconds.length>0
     && music.onsetTimesSeconds.every((t,i,a)=>finite(t)&&t>=0&&t<music.durationSeconds&&(i===0||t>a[i-1]!));
 }
+type RhythmRequest = NonNullable<RhythmStory['rhythm']>;
+type UsedSpan = { sourceId:string; inSeconds:number; outSeconds:number };
+type Placement = { candidate:Candidate; start:number; duration:number };
+type ClipSlot = { end:RhythmEnd; frames:number };
+const minClipFrames=(fps:number)=>Math.max(1,Math.ceil(0.4*fps-1e-9));
+const maxClipFrames=(fps:number)=>Math.floor(1.2*fps+1e-9);
+
+function clipSlots(request:RhythmRequest, ends:RhythmEnd[], fps:number, uniform=false):ClipSlot[] {
+  const count=request.clipCount??3, min=minClipFrames(fps), max=maxClipFrames(fps);
+  const center=Math.min(max,Math.max(min,Math.round((request.clipSeconds??0.8)*fps)));
+  return ends.flatMap(end=>{
+    // Mirrored frame offsets preserve the reservation even at fractional frame rates.
+    const amount=uniform||request.clipSeconds!==undefined?0:
+      Math.min(center-min,max-center,Math.round(0.2*(request[end]?.energy??0.8)*fps));
+    return Array.from({length:count},(_,i)=>{
+      const offset=(count-1-2*i)/(count-1);
+      const delta=Math.sign(offset)*Math.round(Math.abs(offset)*amount);
+      return {end,frames:center+(end==='opening'?delta:-delta)};
+    });
+  });
+}
+
+/** A frame can be reached with different source requirements. Keep a compact timing
+ *  table, then recover other predecessors lazily if the preferred cuts cannot be placed. */
+function* beatSchedules(slots:ClipSlot[], music:RhythmMusic, fps:number, candidates:Candidate[], bodySeconds=0,
+  beforeLanding=0, band?:RhythmDirection['durationBand']):Generator<ClipSlot[]> {
+  const min=minClipFrames(fps),max=maxClipFrames(fps);
+  // One shot can supply at most one slot, even if it has several safe ranges.
+  // Ignore overlap and protection here: this is an optimistic upper bound only.
+  const capacity=new Map<string,number>();
+  for(const c of candidates){
+    if(!slots.some(slot=>c.eligibleFor.includes(slot.end)))continue;
+    const frames=Math.min(max,Math.floor((c.range.outSeconds-c.range.inSeconds+1e-7)*fps));
+    if(frames<min||frames/fps<c.readingSeconds-1e-6)continue;
+    const id=JSON.stringify([c.sourceId,c.shotId]);
+    capacity.set(id,Math.max(capacity.get(id)??0,frames));
+  }
+  if(capacity.size<slots.length)return;
+  const longest=[...capacity.values()].sort((a,b)=>b-a).slice(0,slots.length);
+  const maxTotal=longest.reduce((sum,n)=>sum+n,0);
+  if(band&&bodySeconds+maxTotal/fps<band.minSeconds-1/fps-1e-6)return;
+  const onsets=new Map<RhythmEnd,Map<number,{first:number;last:number}>>();
+  for(const end of new Set(slots.map(slot=>slot.end))){
+    const offset=end==='opening'?0:beforeLanding;
+    const grid=new Map<number,{first:number;last:number}>();
+    for(const t of music.onsetTimesSeconds){
+      if(t<offset)continue;
+      if(t>offset+slots.length*1.2+1/fps)break;
+      const raw=(t-offset)*fps, frame=Math.round(raw);
+      grid.set(frame,{first:grid.get(frame)?.first??raw,last:raw});
+    }
+    onsets.set(end,grid);
+  }
+  // Use exactly the same measured-onset test on the forward and backward passes.
+  const measured=(end:RhythmEnd,spent:number,frames:number)=>{
+    if(frames>longest[0]!)return false;
+    const grid=onsets.get(end)!,at=spent+frames;
+    // At 24fps the last legal frame for 1.2s is 28, while the closest is 29.
+    return grid.has(at)
+      ||frames===max&&(grid.get(at+1)?.first??Infinity)<=spent+1.201*fps
+      ||frames===min&&(grid.get(at-1)?.last??-Infinity)>=spent+0.399*fps;
+  };
+  type Path={cost:number; previous:number};
+  const layers=[new Map<number,Path>([[0,{cost:0,previous:0}]])];
+  for(const slot of slots){
+    const next=new Map<number,Path>();
+    for(const [spent,path] of layers.at(-1)!){
+      for(let frames=min;frames<=max;frames++){
+        if(!measured(slot.end,spent,frames))continue;
+        const at=spent+frames,cost=path.cost+(frames-slot.frames)**2;
+        if(cost<(next.get(at)?.cost??Infinity)){
+          next.set(at,{cost,previous:spent});
+        }
+      }
+    }
+    if(!next.size)return;
+    layers.push(next);
+  }
+  const targets=[...layers.at(-1)!].filter(([spent])=>{
+    const total=bodySeconds+spent/fps;
+    return !band||total>=band.minSeconds-1/fps-1e-6&&total<=band.maxSeconds+1/fps+1e-6&&music.durationSeconds>=total+0.5-1e-6;
+  }).sort(([,a],[,b])=>a.cost-b.cost);
+  // Preserve the original first choices. No alternative is expanded if any of them fits.
+  for(const [target] of targets){
+    let at=target;
+    const clips:ClipSlot[]=[];
+    for(let i=slots.length;i>0;i--){
+      const previous=layers[i]!.get(at)!.previous;
+      clips[i-1]={end:slots[i-1]!.end,frames:at-previous};
+      at=previous;
+    }
+    yield clips;
+  }
+  // A dense 24-cut grid can have exponentially many paths. Visit only a bounded
+  // number of predecessor states and keep at most one active branch per depth.
+  let remaining=8192;
+  const alternative:ClipSlot[]=[];
+  function* recover(i:number,at:number,changed:boolean):Generator<ClipSlot[]> {
+    if(i===0){
+      if(changed)yield alternative.slice();
+      return;
+    }
+    if(remaining<=0)return;
+    remaining--;
+    const slot=slots[i-1]!,preferred=layers[i]!.get(at)!.previous;
+    const choices:Path[]=[];
+    for(let frames=min;frames<=max;frames++){
+      const previous=at-frames,prefix=layers[i-1]!.get(previous);
+      if(prefix&&measured(slot.end,previous,frames)){
+        choices.push({previous,cost:prefix.cost+(frames-slot.frames)**2});
+      }
+    }
+    for(const {previous} of choices.sort((a,b)=>a.cost-b.cost)){
+      if(i>1&&remaining<=0)return;
+      alternative[i-1]={end:slot.end,frames:at-previous};
+      yield* recover(i-1,previous,changed||previous!==preferred);
+    }
+  }
+  for(const [target] of targets)yield* recover(slots.length,target,false);
+}
+
+function safeStart(candidate:Candidate,duration:number,fps:number,used:UsedSpan[]):number|undefined {
+  if(duration<candidate.readingSeconds-1e-6||duration>candidate.range.outSeconds-candidate.range.inSeconds+1e-7)return;
+  const occupied=used.filter(s=>s.sourceId===candidate.sourceId&&s.outSeconds+1>candidate.range.inSeconds&&s.inSeconds-1<candidate.range.outSeconds);
+  const starts=[candidate.range.inSeconds,...occupied.map(s=>s.outSeconds+1),...candidate.protections.map(p=>p.outSeconds)];
+  for(const raw of starts.sort((a,b)=>a-b)){
+    const start=Math.ceil((raw-1e-8)*fps)/fps,endAt=start+duration;
+    if(start<candidate.range.inSeconds-1e-7||endAt>candidate.range.outSeconds+1e-7)continue;
+    if(occupied.some(s=>!(endAt<=s.inSeconds-1+1e-7||start>=s.outSeconds+1-1e-7)))continue;
+    if(!candidate.protections.some(p=>partiallyCuts(start,endAt,p)))return start;
+  }
+}
+
+/** Use the same evidence and frame lengths for both reservation and final placement. */
+function placeInOrder(candidates:Candidate[],slots:ClipSlot[],fps:number,body:UsedSpan[],order:number[]):Placement[]|null {
+  const used=[...body],placed:Placement[]=[];
+  const seen=new Set<string>(),messages=new Set<string>();
+  for(const index of order){
+    const slot=slots[index]!;
+    const duration=slot.frames/fps;
+    if(duration<0.4-1e-6||duration>1.2+1e-6)return null;
+    let pick:Placement|undefined;
+    for(const candidate of candidates){
+      const id=JSON.stringify([candidate.sourceId,candidate.shotId]);
+      if(!candidate.eligibleFor.includes(slot.end)||seen.has(id))continue;
+      const start=safeStart(candidate,duration,fps,used);
+      if(start===undefined)continue;
+      // Prefer new information when available. A different angle on the same event remains usable.
+      if(!candidate.message||!messages.has(candidate.message)){
+        pick={candidate,start,duration};break;
+      }
+      pick??={candidate,start,duration};
+    }
+    if(!pick)return null;
+    const {candidate,start}=pick;
+    placed[index]=pick;
+    used.push({sourceId:candidate.sourceId,inSeconds:start,outSeconds:start+duration});
+    seen.add(JSON.stringify([candidate.sourceId,candidate.shotId]));
+    if(candidate.message)messages.add(candidate.message);
+  }
+  return placed;
+}
+
+function placeClips(candidates:Candidate[],slots:ClipSlot[],fps:number,body:UsedSpan[]):Placement[]|null {
+  const order=slots.map((_,index)=>index);
+  const preferred=placeInOrder(candidates,slots,fps,body,order);
+  if(preferred)return preferred;
+  // A highly rated shared shot can be the only remaining choice for a later slot.
+  // Retry the scarcest positions first, keeping the original order in the result.
+  const counts=slots.map(slot=>candidates.filter(c=>c.eligibleFor.includes(slot.end)
+    &&c.readingSeconds<=slot.frames/fps+1e-6&&c.range.outSeconds-c.range.inSeconds>=slot.frames/fps-1e-7).length);
+  if(counts.includes(0))return null;
+  order.sort((a,b)=>counts[a]!-counts[b]!);
+  return order.some((index,i)=>index!==i)?placeInOrder(candidates,slots,fps,body,order):null;
+}
+
+function defaultSchedules(request:RhythmRequest,ends:RhythmEnd[],fps:number):ClipSlot[][] {
+  const slots=clipSlots(request,ends,fps);
+  return request.clipSeconds===undefined&&ends.length?[slots,clipSlots(request,ends,fps,true)]:[slots];
+}
+
+export function reserveRhythmShots(sources:EditTimeline['sources'], analyses:RhythmAnalysis[], request:RhythmRequest,
+  ends:RhythmEnd[], fps:number, music?:RhythmMusic):{reserved:Record<string,string[]>;reservedSeconds:number} {
+  const reserved:Record<string,string[]>=Object.create(null);
+  if(!ends.length)return {reserved,reservedSeconds:0};
+  if(!finite(fps)||fps<=0||fps>120)fail('RHYTHM_DIRECTION_INPUT','帧率非法');
+  const candidates=gather({sources},analyses).candidates.filter(c=>!c.neededInBody);
+  const options=ends.length===2&&request.mode!=='bookends'?[ends,...ends.map(end=>[end])]:[ends];
+  for(const option of options){
+    const defaults=defaultSchedules(request,option,fps);
+    let schedules:Iterable<ClipSlot[]>=defaults;
+    // The opening has a known time origin before body planning. The ending depends on that body.
+    if(request.beatSync&&option.includes('opening')&&validateMusic(music)){
+      const opening=beatSchedules(clipSlots(request,['opening'],fps),music,fps,candidates);
+      const endings=option.includes('ending')?defaults.map(slots=>slots.filter(slot=>slot.end==='ending')):[[]];
+      schedules=(function*(){
+        for(const start of opening)for(const end of endings)yield [...start,...end];
+      })();
+    }
+    for(const slots of schedules){
+      const placement=placeClips(candidates,slots,fps,[]);
+      if(!placement)continue;
+      for(const {candidate} of placement)(reserved[candidate.sourceId]??=[]).push(candidate.shotId);
+      return {reserved,reservedSeconds:round(placement.reduce((sum,p)=>sum+p.duration,0))};
+    }
+  }
+  return {reserved,reservedSeconds:0};
+}
+
+function visibleLanding(clock:RhythmClockEntry[]):number {
+  const last=clock.at(-1)!;
+  return round(last.endSeconds-last.startSeconds-last.overlapSeconds);
+}
+
 /** Keep a complete draft body. Choose only unused, evidenced short ranges; no implicit speed changes. */
 export function compileRhythmDirection({timeline,story={},analyses=[],music}: {timeline: EditTimeline; story?: RhythmStory; analyses?: RhythmAnalysis[]; music?: RhythmMusic}): DirectedTimeline {
   assertRhythmStory(story);
@@ -221,8 +466,8 @@ export function compileRhythmDirection({timeline,story={},analyses=[],music}: {t
   if(timeline.sourceGapPolicy==='single-take-talking-head'||body.some(s=>(s.speed??1)!==1)) {
     reasons.push('口播单条顺序或现有变速不允许插入蒙太奇'); opening=false; ending=false;
   }
-  const last=body.at(-1)!;
-  if(last.durationSeconds<landing) { reasons.push('最后镜头不足所需落版停留'); opening=false; ending=false; }
+  const last=body.at(-1)!,bodyClock=rhythmOutputClock(original);
+  if(visibleLanding(bodyClock)<landing) { reasons.push('扣除转场后最后镜头不足所需落版停留'); opening=false; ending=false; }
   if(!possibleMusic) {opening=false;ending=false;}
   // A declared crossfade at an insertion boundary is intent, not something to erase silently.
   const nonHard=(s:EditTimelineSegment)=>s.transitionIn&&!['cut','match_cut','jump_cut'].includes(s.transitionIn.type);
@@ -230,57 +475,36 @@ export function compileRhythmDirection({timeline,story={},analyses=[],music}: {t
   if(ending&&nonHard(last)) {ending=false;reasons.push('落版入口声明非硬切，保留该意图');}
   const requestedEnds={opening,ending};
   const attempt=(useOpening:boolean,useEnding:boolean) => {
+    if(!useOpening&&!useEnding)return {timeline:clone(original),selected:[],clock:bodyClock};
+    const ends:RhythmEnd[]=[];
+    if(useOpening)ends.push('opening');
+    if(useEnding)ends.push('ending');
+    if(body.length+ends.length*count>2000||data.candidates.length<ends.length*count)return null;
     const used=body.map(s=>({sourceId:s.sourceId,inSeconds:s.sourceIn,outSeconds:s.sourceOut}));
-    const selected:RhythmDirection['selections']=[];
-    const make=(end:RhythmEnd,startClock:number):EditTimelineSegment[]|null=>{
-      const result:EditTimelineSegment[]=[];let cursor=startClock;
-      /** 帧对齐可表示区间：0.4s 与 1.2s 都要落在整数帧上（24fps 下 1.2×24=28.8 → 夹到 28 帧=1.1667s）。 */
-      const minFrames=Math.max(1,Math.ceil((0.4-1e-9)*fps));
-      const maxFrames=Math.max(minFrames,Math.floor((1.2+1e-9)*fps));
-      for(let i=0;i<count;i++) {
-        const desired=beats?music!.onsetTimesSeconds.filter(t=>t-cursor>=0.4-0.001&&t-cursor<=1.2+0.001).sort((a,b)=>Math.abs(a-cursor-clipSeconds)-Math.abs(b-cursor-clipSeconds))[0]:cursor+clipSeconds;
-        if(desired===undefined)return null;
-        /**
-         * 帧对齐 bug 修复（T-2026-1017）：旧实现 `Math.round(seconds*fps)` 后直接拿 duration 与
-         * `>1.2` 比较——24fps 下请求 1.2s 会取整成 29 帧（1.2083s）而被判非法，整段首尾快切
-         * 静默降级为 natural（用户侧只看到"没有快切"，日志里也只有一个原因串）。
-         * 现在先把请求帧数夹进 [ceil(0.4fps), floor(1.2fps)]，再换算 duration。
-         */
-        const frames=Math.min(maxFrames,Math.max(minFrames,Math.round((desired-cursor)*fps))), duration=frames/fps;
-        if(duration<0.4-0.001||duration>1.2+0.001)return null;
-        let pick:{candidate:Candidate;start:number}|undefined;
-        for(const candidate of data.candidates) {
-          if(!candidate.eligibleFor.includes(end)||selected.some(s=>s.sourceId===candidate.sourceId&&s.shotId===candidate.shotId))continue;
-          // Search frame-aligned safe starts, including after occupied ranges; bounded by each source.
-          const starts=[candidate.range.inSeconds,...used.filter(s=>s.sourceId===candidate.sourceId).map(s=>s.outSeconds+1),...candidate.protections.map(p=>p.outSeconds)];
-          for(const raw of starts.sort((a,b)=>a-b)) {
-            const start=Math.ceil((raw-1e-8)*fps)/fps,endAt=start+duration;
-            if(start<candidate.range.inSeconds-1e-7||endAt>candidate.range.outSeconds+1e-7)continue;
-            if(used.some(s=>s.sourceId===candidate.sourceId&&!(endAt<=s.inSeconds-1+1e-7||start>=s.outSeconds+1-1e-7)))continue;
-            if(candidate.protections.some(p=>partiallyCuts(start,endAt,p)))continue;
-            pick={candidate,start};break;
-          }
-          if(pick)break;
-        }
-        if(!pick)return null;
-        const {candidate,start}=pick,id='rhythm-'+end+'-'+String(i+1).padStart(2,'0');
-        if(body.some(s=>s.segmentId===id)) fail('RHYTHM_DIRECTION_INPUT','保留编号冲突：'+id);
-        const endAt=round(start+duration);
-        const s:EditTimelineSegment={seq:0,segmentId:id,groupId:'rhythm-'+end,sourceId:candidate.sourceId,sourceIn:round(start),sourceOut:endAt,durationSeconds:round(duration),speed:1,
-          motive:candidate.range.reason,highlightRef:candidate.shotId,transitionIn:{type:'cut'},audio:{mode:'original'}};
-        result.push(s);used.push({sourceId:candidate.sourceId,inSeconds:start,outSeconds:endAt});
-        selected.push({segmentId:id,sourceId:s.sourceId,shotId:candidate.shotId,end,sourceIn:s.sourceIn,sourceOut:s.sourceOut,reason:candidate.range.reason});cursor=round(cursor+duration);
+    const schedules=beats
+      ?beatSchedules(clipSlots(request,ends,fps),music!,fps,data.candidates,bodyClock.at(-1)!.endSeconds,bodyClock.at(-2)?.endSeconds??0,band)
+      :defaultSchedules(request,ends,fps);
+    for(const slots of schedules){
+      const placements=placeClips(data.candidates,slots,fps,used);
+      if(!placements)continue;
+      const selected:RhythmDirection['selections']=[],intro:EditTimelineSegment[]=[],outro:EditTimelineSegment[]=[];
+      for(const [index,{candidate,start,duration}] of placements.entries()){
+        const end=slots[index]!.end,result=end==='opening'?intro:outro;
+        const id='rhythm-'+end+'-'+String(result.length+1).padStart(2,'0');
+        if(body.some(s=>s.segmentId===id))fail('RHYTHM_DIRECTION_INPUT','保留编号冲突：'+id);
+        const sourceIn=round(start),sourceOut=round(start+duration);
+        const {sourceId,shotId}=candidate,reason=candidate.range.reason;
+        result.push({seq:0,segmentId:id,groupId:'rhythm-'+end,sourceId,sourceIn,sourceOut,durationSeconds:round(duration),speed:1,
+          motive:reason,highlightRef:shotId,transitionIn:{type:'cut'},audio:{mode:'original'}});
+        selected.push({segmentId:id,sourceId,shotId,end,sourceIn,sourceOut,reason});
       }
-      return result;
-    };
-    const intro=useOpening?make('opening',0):[];if(!intro)return null;
-    const partial={...original,segments:[...intro,...body.slice(0,-1)]};
-    const endStart=rhythmOutputClock(partial).at(-1)?.endSeconds??0;
-    const outro=useEnding?make('ending',endStart):[];if(!outro)return null;
-    const segments=[...intro,...body.slice(0,-1),...outro,last].map((s,seq)=>({...s,seq}));
-    if(!useOpening&&!useEnding)return {timeline:clone(original),selected:[],clock:rhythmOutputClock(original)};
-    const master=computeMasterTimeline(segments);segments.forEach((s,i)=>{s.masterIn=master[i]!.masterIn;s.masterOut=master[i]!.masterOut;});
-    const next={...original,segments};return {timeline:next,selected,clock:rhythmOutputClock(next)};
+      const segments=[...intro,...body.slice(0,-1),...outro,last].map((s,seq)=>({...s,seq}));
+      const master=computeMasterTimeline(segments);
+      segments.forEach((s,i)=>{s.masterIn=master[i]!.masterIn;s.masterOut=master[i]!.masterOut;});
+      const next={...original,segments};
+      return {timeline:next,selected,clock:rhythmOutputClock(next)};
+    }
+    return null;
   };
   const combos:Array<[boolean,boolean]> = mode==='auto'
     ? [[opening,ending],...(opening&&ending?[[true,false],[false,true]] as Array<[boolean,boolean]>:[]),[false,false]]
@@ -303,6 +527,8 @@ export function compileRhythmDirection({timeline,story={},analyses=[],music}: {t
   (result.target as EditTimeline['target'] & {durationBand:RhythmDirection['durationBand']}).durationBand=clone(band);
   const regions:RhythmDirection['regions']=(['opening','ending'] as const).filter(has).map(end=>{
     const ids=compiled!.selected.filter(s=>s.end===end).map(s=>s.segmentId),entries=compiled!.clock.filter(c=>ids.includes(c.segmentId));
+    const lengths=entries.map(c=>round(c.endSeconds-c.startSeconds));
+    reasons.push((end==='opening'?'开场':'回收')+'镜长 '+lengths.join(' → ')+'s'+(beats?'，按实际音乐瞬态选点':'，原速硬切'));
     return {end,segmentIds:ids,startSeconds:entries[0]!.startSeconds,endSeconds:entries.at(-1)!.endSeconds,cutTimesSeconds:entries.map(c=>c.endSeconds)};
   });
   result.rhythmDirection={schemaVersion:RHYTHM_DIRECTION_SCHEMA,requestedMode:mode,mode:selectedMode,reasons,originalTimelineSha256:timelineRhythmDigest(timeline),timelineSha256:timelineRhythmDigest(result),
@@ -321,24 +547,42 @@ export function assertRhythmDirection(timeline: EditTimeline): RhythmDirection |
   if(!value)return null;
   if(value.schemaVersion!==RHYTHM_DIRECTION_SCHEMA || timelineRhythmDigest(timeline)!==value.timelineSha256) fail('RHYTHM_DIRECTION_CHANGED','时间轴在节奏编译后已变化，请从草稿重编译字幕和成片');
   const clock=rhythmOutputClock(timeline);
-  if(hash(clock)!==hash(value.clock)||Math.abs((clock.at(-1)?.endSeconds??0)-value.expectedOutputSeconds)>0.001)fail('RHYTHM_DIRECTION_CHANGED','最终输出时钟变化');
+  if(!finite(value.expectedOutputSeconds)||hash(clock)!==hash(value.clock)||clock.at(-1)?.endSeconds!==value.expectedOutputSeconds)fail('RHYTHM_DIRECTION_CHANGED','最终输出时钟变化');
   const total=value.expectedOutputSeconds;
-  if(total<value.durationBand.minSeconds-1/timeline.target.fps||total>value.durationBand.maxSeconds+1/timeline.target.fps)fail('RHYTHM_DIRECTION_CHANGED','不满足请求时长带');
+  if(!value.durationBand||value.durationBand.minSeconds!==timeline.target.durationBand?.minSeconds||value.durationBand.maxSeconds!==timeline.target.durationBand?.maxSeconds
+    ||total<value.durationBand.minSeconds-1/timeline.target.fps||total>value.durationBand.maxSeconds+1/timeline.target.fps)fail('RHYTHM_DIRECTION_CHANGED','不满足请求时长带');
+  const ends=(['opening','ending'] as const).filter(end=>value.mode==='bookends'||value.mode===end);
+  if(!['opening','ending','bookends','natural'].includes(value.mode)||value.requestedMode!=='auto'&&value.requestedMode!==value.mode
+    ||!Number.isInteger(value.clipCount)||value.clipCount<2||value.clipCount>12
+    ||!finite(value.minLandingSeconds)||value.minLandingSeconds<1.5||value.minLandingSeconds>20
+    ||!Array.isArray(value.regions)||value.regions.length!==ends.length
+    ||!Array.isArray(value.selections)||value.selections.length!==ends.length*value.clipCount
+    ||!Array.isArray(value.originalSegmentIds)||!value.originalSegmentIds.length
+    ||value.originalSegmentIds.length+value.selections.length!==timeline.segments.length
+    ||!Array.isArray(value.protections))fail('RHYTHM_DIRECTION_CHANGED','分区或选镜数量不符');
   const original=timeline.segments.filter(s=>value.originalSegmentIds.includes(s.segmentId)).map(s=>s.segmentId);
   if(hash(original)!==hash(value.originalSegmentIds)) fail('RHYTHM_DIRECTION_CHANGED','正文被删除或重排');
   if(value.mode!=='natural') {
     if(timeline.segments.some(s=>(s.speed??1)!==1))fail('RHYTHM_DIRECTION_CHANGED','首尾快切必须 1x');
-    if(timeline.segments.at(-1)?.segmentId!==value.originalSegmentIds.at(-1)||timeline.segments.at(-1)!.durationSeconds<value.minLandingSeconds)fail('RHYTHM_DIRECTION_CHANGED','最终落版不足');
+    if(timeline.segments.at(-1)?.segmentId!==value.originalSegmentIds.at(-1)||visibleLanding(clock)<value.minLandingSeconds)fail('RHYTHM_DIRECTION_CHANGED','最终落版不足');
   }
-  for(const end of ['opening','ending'] as const) {
-    const required=value.mode==='bookends'||value.mode===end, region=value.regions.find(r=>r.end===end);
-    if(required!==Boolean(region))fail('RHYTHM_DIRECTION_CHANGED','分区缺失或多余');
-    if(!region)continue;
+  for(const [index,end] of ends.entries()) {
+    const region=value.regions[index];
+    if(region?.end!==end)fail('RHYTHM_DIRECTION_CHANGED','分区缺失或多余');
     const expectedStart=end==='opening'?0:timeline.segments.length-1-value.clipCount;
     const segments=timeline.segments.slice(expectedStart,expectedStart+value.clipCount);
-    if(segments.length!==value.clipCount||hash(segments.map(s=>s.segmentId))!==hash(region.segmentIds)
-      ||segments.some(s=>s.durationSeconds<0.4-0.001||s.durationSeconds>1.2+0.001))fail('RHYTHM_DIRECTION_CHANGED',end+' 没有真实连续快切');
-    if(region.cutTimesSeconds.some(t=>!clock.some(c=>Math.abs(c.endSeconds-t)<0.001)))fail('RHYTHM_DIRECTION_CHANGED','切点与时钟不符');
+    const entries=clock.slice(expectedStart,expectedStart+value.clipCount);
+    if(segments.length!==value.clipCount||!Array.isArray(region.segmentIds)||hash(segments.map(s=>s.segmentId))!==hash(region.segmentIds)
+      ||segments.some(s=>value.originalSegmentIds.includes(s.segmentId)||s.durationSeconds<0.4-0.001||s.durationSeconds>1.2+0.001))fail('RHYTHM_DIRECTION_CHANGED',end+' 没有真实连续快切');
+    if(region.startSeconds!==entries[0]!.startSeconds||region.endSeconds!==entries.at(-1)!.endSeconds
+      ||!Array.isArray(region.cutTimesSeconds)||hash(region.cutTimesSeconds)!==hash(entries.map(c=>c.endSeconds)))fail('RHYTHM_DIRECTION_CHANGED','切点与时钟不符');
+    for(const [i,s] of segments.entries()){
+      const selection=value.selections[index*value.clipCount+i];
+      if(selection?.end!==end||selection.segmentId!==s.segmentId||selection.sourceId!==s.sourceId
+        ||selection.shotId!==s.highlightRef||selection.reason!==s.motive||selection.sourceIn!==s.sourceIn||selection.sourceOut!==s.sourceOut){
+        fail('RHYTHM_DIRECTION_CHANGED',end+' 选镜与源时间码不符');
+      }
+    }
   }
   assertProtections(timeline,value.protections);
   if(value.beatSync) {

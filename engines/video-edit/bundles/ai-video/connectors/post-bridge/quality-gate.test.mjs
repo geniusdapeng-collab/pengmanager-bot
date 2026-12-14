@@ -157,3 +157,20 @@ test("返修版本可回读所属交付根，版本或工程身份不符及父�
   await assert.rejects(resolveDeliveryRoot({ manifestDir: versionDir, manifest, allowedRoots: [versionDir] }), { code: "post_quality_failed" });
   await assert.rejects(resolveDeliveryRoot({ manifestDir: base, manifest }), { code: "post_quality_failed" });
 });
+
+test("精确帧数合约逐帧核验，差一帧、空值或与时长冲突均不得进入容差路径", async () => {
+  const input = request();
+  const asset = input.assets[0];
+  asset.expectedFrames = 10;
+  const exact = await inspectPostQuality(input);
+  assert.equal(exact.passed, true, exact.assets[0].error);
+  assert.equal(exact.assets[0].clock.frames, 10);
+  asset.durationSeconds = 0.44;
+  assert.match((await inspectPostQuality(input)).assets[0].error, /FILM_CLOCK_DURATION_CONFLICT/);
+  for (const frames of [11, null]) {
+    asset.expectedFrames = frames;
+    assert.match((await inspectPostQuality(input)).assets[0].error, /FILM_VIDEO_CLOCK_MISMATCH/);
+  }
+  delete asset.expectedFrames;
+  assert.equal((await inspectPostQuality(input)).passed, true);
+});

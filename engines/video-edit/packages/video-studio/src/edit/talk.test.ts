@@ -555,3 +555,139 @@ describe("edit/talk：时间轴、字幕与质检", () => {
     expect(splitTalkCaptionLinesByWords([..."一二三四五六七八九十十一十二十三"].map((char) => ({ text: char }))).length).toBeGreaterThan(1);
   });
 });
+
+describe("edit/talk：剪取决策、气口、字幕与主轨同源", () => {
+  function render(sentences: TalkSentence[], options: Parameters<typeof planTalkCut>[3] = {}) {
+    const analysis = analyzeTalkTranscript(sentences);
+    const plan = planTalkCut(sentences, analysis, buildEmotionCurve(sentences, analysis), options);
+    const drafts = draftTalkSegments(sentences, analysis, plan);
+    const captions = buildTalkCaptions(sentences, drafts);
+    return { sentences, analysis, plan, drafts, captions };
+  }
+
+  it("压缩片头 2s 等待只留紧邻首词的 0.4s，不跨剪口吞回等待", () => {
+    const result = render(buildSentences([["s1", [["今天出发", 1.5, 2]]]]));
+    expect(result.plan.keepSpans).toEqual([{ start: 1.6, end: 3.5 }]);
+    expect(result.drafts[0]).toMatchObject({ start: 1.6, end: 3.5, text: "今天出发" });
+    expect(result.captions.totalDurationSeconds).toBe(result.plan.metrics.keptSeconds);
+    expect(validateTalkCut(result).ok).toBe(true);
+  });
+
+  it("连续长句在换气处分屏，保留屏间和句末气口，不误报跳切或造成无故变焦", () => {
+    const result = render(buildSentences([
+      ["s1", [["沿着河边一直向前走", 2], ["走过拱桥", 1], ["穿过竹林之后", 1, 0.35], ["就能看到那座旧车站", 2, 0.08]]],
+      ["s2", [["我们到了", 1, 0.35]]],
+    ]));
+    expect(result.drafts[0]!.text).toBe("沿着河边一直向前走走过拱桥");
+    expect(result.captions.totalDurationSeconds).toBe(result.plan.metrics.keptSeconds);
+    expect(result.drafts.every(draft => !draft.jumpCut && !draft.punchIn)).toBe(true);
+    expect(result.drafts.map(draft => draft.text).join("")).toBe(result.sentences.map(s => s.text).join(""));
+    expect(result.captions.cues.every(cue => cue.lines.every(line => [...line].length <= 12))).toBe(true);
+    expect(validateTalkCut(result).ok).toBe(true);
+  });
+
+  it("25 字快句重新分配末屏，末词 0.2s 不单独成段也不挤到第 25 字", () => {
+    const result = render(buildSentences([["s1", Array.from({ length: 25 }, (_, i) => [String.fromCodePoint(0x4e30 + i), 0.2])]]));
+    expect(result.drafts).toHaveLength(2);
+    expect(result.drafts.every(draft => draft.end - draft.start >= 0.4 && [...draft.text].length <= 24)).toBe(true);
+    expect(result.captions.totalDurationSeconds).toBe(5);
+  });
+
+  it("字幕先找能同时装下两行的完整词界，不拆开分词的数字小数点", () => {
+    expect(splitTalkCaptionLinesByWords([{ text: "穿过竹林之后" }, { text: "就能看到那座旧车站" }]))
+      .toEqual(["穿过竹林之后", "就能看到那座旧车站"]);
+    const result = render(buildSentences([["s1", [
+      ["本周正式发布", 1], ["V4", 0.4], [".", 0.1], ["1", 0.2], ["版本的完整说明", 1.5],
+    ]]]));
+    expect(result.captions.cues[0]?.lines.some(line => line.includes("V4.1"))).toBe(true);
+    expect(validateTalkCut(result).ok).toBe(true);
+  });
+
+  it("剪点落在两个词中间时，不能靠两份残缺字幕互证过关", () => {
+    const result = render(buildSentences([["s1", [["今天", 1], ["必须保留", 1], ["出发", 1]]]]));
+    const bad = { ...result, captions: { cues: [
+      { ...result.captions.cues[0]!, sourceEnd: 1.5, masterEnd: 1.5, text: "今天", lines: ["今天"] },
+      { ...result.captions.cues[0]!, segmentId: "other", sourceStart: 1.5, masterStart: 1.5, text: "出发", lines: ["出发"] },
+    ] } };
+    expect(validateTalkCut(bad).ok).toBe(false);
+  });
+
+  it("影片开头等待仅属于裁头，恢复原景别与推近同样能遮盖真实跳切", () => {
+    const result = render(buildSentences([
+      ["s1", [["起点", 1, 1.5]]], ["s2", [["经过小镇", 2, 1.8]]], ["s3", [["到达终点", 2, 1.4]]],
+    ]));
+    const { timeline } = buildTalkTimeline(result.sentences, result.analysis, result.plan, {
+      timelineId: "return-to-wide",
+      source: { sourceId: "test", sha256: "a".repeat(64), path: "test.mp4", fps: 30 },
+      target: { durationSeconds: result.plan.metrics.keptSeconds, aspectRatio: "9:16", fps: 30, platform: "test" },
+    });
+    expect(timeline.segments[2]?.motive).toContain("恢复原景别");
+    expect(validateTalkCut(result).checks.find(c => c.id === "talk.punchInCoverage")?.detail).toContain("跳切 2 处");
+  });
+
+  it("长笑点句仍保护尾部填充、句后回落，非峰值仍按常规压缩", () => {
+    const sentences = buildSentences([
+      ["s1", [["我想了整整一下午", 3], ["呃", 0.5], ["还没想明白", 1.5]]],
+      ["s2", [["我再试试", 2, 1.8]]],
+    ]);
+    const analysis = analyzeTalkTranscript(sentences);
+    const emotion = buildEmotionCurve(sentences, analysis, { labels: [{ sentenceId: "s1", laughter: true }] });
+    const plan = planTalkCut(sentences, analysis, emotion, { fillerKeepRateFloor: 0 });
+    expect(plan.decisions.find(d => d.target === "filler")).toMatchObject({ action: "keep", reason: "humor-keep" });
+    expect(plan.metrics.pauseKeptSeconds).toBe(0.75);
+  });
+
+  it("相邻重复词组以整组步进，短间隔算强调，长间隔重录一次", () => {
+    const repeat = (gap: number) => detectTalkRepetitions(buildSentences([
+      ["s1", [["认真", 0.4], ["听", 0.3], ["认真", 0.5, gap], ["听", 0.3]]],
+    ]));
+    expect(repeat(0.2)).toMatchObject([{ kind: "rhetorical", unitWords: 2, times: 2, keepOccurrence: "all" }]);
+    expect(repeat(1)).toMatchObject([{ kind: "phrase-repeat", unitWords: 2, times: 2, keepOccurrence: "last" }]);
+  });
+
+  it("只留纠正内容时按真实词界剪，禁止用时长中点截断", () => {
+    const result = render(buildSentences([
+      ["s1", [["下周五", 1.3], ["不对", 0.45], ["周六到", 0.8]]],
+    ]), { selfCorrectionPolicy: "trim-mistake" });
+    expect(result.plan.cutSpans).toEqual([{ start: 0, end: 1.75, reason: "repetition" }]);
+    expect(result.captions.cues[0]?.text).toBe("周六到");
+    expect(validateTalkCut(result).ok).toBe(true);
+    const tooShort = render(buildSentences([
+      ["s1", [["下周五", 1.3], ["不对", 0.45], ["周六到", 0.55]]],
+    ]), { selfCorrectionPolicy: "trim-mistake" });
+    expect(validateTalkCut(tooShort).checks).toContainEqual(expect.objectContaining({
+      id: "sentence.fragment:s1", pass: false, hard: true,
+    }));
+  });
+
+  it("开场填充与静音同时剪掉时，不独立生成空字幕或吞回填充", () => {
+    const result = render(buildSentences([
+      ["s1", [["呃", 0.5, 2], ["现在开始", 1.5]]],
+      ["s2", [["嗯", 0.2], ["出发", 1]]],
+    ]), { pauseKeepRateFloor: 0 });
+    expect(result.plan.keepSpans).toEqual([{ start: 2.5, end: 5.2 }]);
+    expect(result.captions.cues[0]?.text).not.toContain("呃");
+    expect(validateTalkCut(result).ok).toBe(true);
+  });
+
+  it("选段不误判其他段的下限恢复，空字幕、改写展示行、错位与漏气口仍硬拦", () => {
+    const base = render(buildSentences([["s1", [["呃", 0.4], ["到了", 1]]], ["s2", [["出发", 1, 1.7]]]]));
+    const { sentences, analysis } = base;
+    const { plan } = applyTalkSelection(sentences, analysis, base.plan, { sentenceIds: ["s2"] });
+    const captions = buildTalkCaptions(sentences, draftTalkSegments(sentences, analysis, plan));
+    const qc = (cues: typeof captions.cues) => validateTalkCut({ sentences, analysis, plan, captions: { cues } });
+    expect(qc(captions.cues).ok).toBe(true);
+    const cue = captions.cues[0]!;
+    expect(qc([]).ok).toBe(false);
+    expect(qc([{ ...cue, lines: ["改写"] }]).ok).toBe(false);
+    expect(qc([{ ...cue, masterStart: 0.4 }]).ok).toBe(false);
+    expect(qc([{ ...cue, sourceStart: cue.sourceStart - 0.2, masterEnd: cue.masterEnd + 0.2 }]).ok).toBe(false);
+  });
+
+  it("语速用有效讲话时长计算，多字词切分和句内长停顿不会改变语速", () => {
+    const sentences = buildSentences([["s1", [["看见", 0.5], ["灯光", 0.5, 1.2]]]]);
+    const analysis = analyzeTalkTranscript(sentences);
+    expect(analysis.stats).toMatchObject({ speechSeconds: 1, wpm: 240, pauseSeconds: 1.2 });
+    expect(computeTalkProsody(sentences, { pauses: analysis.pauses }).sentences[0]?.charsPerSecond).toBe(4);
+  });
+});

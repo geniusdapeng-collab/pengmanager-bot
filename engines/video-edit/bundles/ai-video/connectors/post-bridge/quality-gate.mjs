@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { probeMedia, runBin, sha256File } from "../subtitle-bridge/measure.mjs";
 import { fontsRoot, loadFontCatalog } from "../subtitle-bridge/core.mjs";
+import { readFilmClock, assertFilmClock } from "./film-clock.mjs";
 import { measureLoudness } from "../bgm-bridge/measure.mjs";
 
 export const POST_QUALITY_STAGES = Object.freeze(["cover", "bgm", "subtitles", "danmaku", "transitions", "color", "resolution"]);
@@ -251,8 +252,19 @@ export async function inspectPostQuality({ root, assets = [], contract = {}, rec
           if (!(row.probe.videoDuration > 0)) throw new Error("没有可核实的视频轨时长");
           if (asset.requireAudio && !row.probe.hasAudio) throw new Error("应有音轨的成片缺音轨");
           if (Number.isFinite(asset.fps) && Math.abs(row.probe.fps - asset.fps) > 0.02) throw new Error("实际帧率与交付契约不一致");
-          const tolerance = Math.max(0.1, 2 / (row.probe.fps || 25));
-          if (Number.isFinite(asset.durationSeconds) && Math.abs(row.probe.videoDuration - asset.durationSeconds) > tolerance) throw new Error("实际视频轨时长与执行时间轴不一致");
+          if (Object.hasOwn(asset, "expectedFrames")) {
+            row.clock = assertFilmClock(readFilmClock(realFile, bins?.ffprobe ?? "ffprobe"),
+              asset.expectedFrames, asset.fps, asset.requireAudio !== false);
+            if (Number.isFinite(asset.durationSeconds) && Math.round(asset.durationSeconds * asset.fps) !== asset.expectedFrames) {
+              throw new Error("FILM_CLOCK_DURATION_CONFLICT");
+            }
+          } else {
+            // Other products still carry legacy, duration-only contracts.
+            const tolerance = Math.max(0.1, 2 / (row.probe.fps || 25));
+            if (Number.isFinite(asset.durationSeconds) && Math.abs(row.probe.videoDuration - asset.durationSeconds) > tolerance) {
+              throw new Error("实际视频轨时长与执行时间轴不一致");
+            }
+          }
           if (asset.requireSubtitleStream) {
             const streamText = (await runBin(bins?.ffprobe ?? "ffprobe", ["-v", "error", "-show_streams", "-of", "json", realFile], { label: "ffprobe(quality-subtitles)", timeoutMs: 30_000 })).stdout;
             if (!JSON.parse(streamText).streams?.some((stream) => stream.codec_type === "subtitle")) throw new Error("软字幕形态没有实际字幕流");

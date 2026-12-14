@@ -19,6 +19,9 @@ export async function executeRhythmSound(input: {
   const sourceSha256 = await rhythmFileSha256(input.file), sourceMedia = rhythmMediaFacts(input.file, input.ffprobe);
   const plan = auditRhythmPlan(input.plan).plan!;
   if (Math.abs(sourceMedia.videoSeconds - plan.totalSeconds) > 1 / sourceMedia.fps + 0.005) throw new Error("RHYTHM_SOUND_TIMELINE_MISMATCH");
+  if (placements.some(p => p.atSec >= sourceMedia.videoSeconds || Math.round(p.atSec * 1000) / 1000 >= sourceMedia.videoSeconds)) {
+    throw new Error("RHYTHM_SOUND_CUE_INVALID: delayed effect would start after the last frame");
+  }
   const attemptDir = join(input.outputDir, `sound-${plan.inputSha256.slice(0, 12)}-${randomUUID()}`);
   mkdirSync(attemptDir, { recursive: true });
   let completed = false;
@@ -106,7 +109,8 @@ export async function executeRhythmEdit(input: {
   if (!before.pass || !before.plan) throw new Error(`RHYTHM_SOURCE_CONTRACT_FAILED: ${before.issues.filter((issue) => issue.severity === "error").map((issue) => `${issue.segmentId ?? "film"}/${issue.code}: ${issue.detail}`).join("; ")}`);
   for (const [index, segment] of plan.segments.entries()) {
     const source = originals[index]!;
-    const changedRange = segment.inSeconds > 1 / input.fps || segment.outSeconds < source.media.videoSeconds - 1 / input.fps;
+    // Audio is sample-based: even a trim shorter than one frame can remove speech.
+    const changedRange = segment.inSeconds > 0.000001 || segment.outSeconds < source.media.videoSeconds - 0.000001;
     if (changedRange && source.hasSpeech && !segment.protectedRanges?.some((range) => range.kind === "speech")) throw new Error(`RHYTHM_SPEECH_PROTECTION_REQUIRED: ${segment.id}: declare the complete spoken intervals before trimming`);
   }
   // A failed attempt cannot leave a mix of current and earlier output slices.
@@ -114,19 +118,30 @@ export async function executeRhythmEdit(input: {
   mkdirSync(attemptDir, { recursive: true });
   const pending: string[] = [];
   const outputs: Array<{ file: string; sha256: string; media: RhythmMediaFacts }> = [];
+  let exportedFrames = 0;
   let completed = false;
   try {
     for (const [index, segment] of before.plan.segments.entries()) {
       const source = originals[index]!, output = join(attemptDir, `segment-${String(index + 1).padStart(3, "0")}.mp4`);
       if (originals.some((entry) => entry.file === resolve(output))) throw new Error("RHYTHM_OUTPUT_OVERWRITES_SOURCE");
       const temp = output.replace(/\.mp4$/i, `.pending-${randomUUID()}.mp4`); pending.push(temp);
-      const filters = rhythmTrimFilters(segment);
-      const args = ["-y", "-i", source.file, "-map", "0:v:0", "-vf", filters.video, "-r", String(input.fps), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"];
+      const filters = rhythmTrimFilters(segment, source.media.fps);
+      // Quantise cumulative cuts. Resample only within the trimmed range, then
+      // cap the fractional tail. Preserve locked clips and protected endings.
+      const span = segment.durationSeconds * input.fps;
+      const wanted = Math.round(segment.endSeconds * input.fps) - exportedFrames;
+      const protectedEnd = (segment.protectedRanges ?? []).reduce((end, r) => Math.max(end, r.outSeconds), segment.inSeconds);
+      const minFrames = Math.max(1, Math.floor(span), Math.ceil((protectedEnd - segment.inSeconds - 0.000001) * input.fps));
+      const frameLimit = Math.max(minFrames, Math.min(Math.ceil(span), wanted));
+      const picture = `${filters.video},fps=fps=${input.fps}:start_time=0:eof_action=pass` + (segment.lockTrim ? "" : `,trim=end_frame=${frameLimit}`);
+      const args = ["-y", "-i", source.file, "-map", "0:v:0", "-vf", picture, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"];
       if (source.media.hasAudio) args.push("-map", "0:a:0", "-af", filters.audio, "-c:a", "aac", "-b:a", "192k");
       else args.push("-an");
       args.push("-movflags", "+faststart", temp);
       execFileSync(input.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
       const media = rhythmMediaFacts(temp, input.ffprobe);
+      if (!Number.isSafeInteger(media.videoFrames) || media.videoFrames < 1) throw new Error(`RHYTHM_VIDEO_CLOCK_UNREADABLE: ${segment.id}`);
+      exportedFrames += media.videoFrames;
       if (source.media.hasAudio && !media.hasAudio) throw new Error(`RHYTHM_PROGRAMME_AUDIO_LOST: ${segment.id}`);
       if (Math.abs(media.fps - input.fps) > 0.001 || Math.abs(media.videoSeconds - segment.durationSeconds) > 1 / input.fps + 0.005) throw new Error(`RHYTHM_TRIM_CLOCK_MISMATCH: ${segment.id}`);
       if (media.width !== source.media.width || media.height !== source.media.height) throw new Error(`RHYTHM_NATIVE_CANVAS_CHANGED: ${segment.id}`);
@@ -136,7 +151,7 @@ export async function executeRhythmEdit(input: {
     }
     const actualDurationsSeconds = outputs.map((output) => output.media.videoSeconds);
     const audit = auditRhythmPlan(plan, { sourceDurationsSeconds, actualDurationsSeconds, frameToleranceSeconds: 1 / input.fps + 0.005 });
-    if (!audit.pass) throw new Error("RHYTHM_OUTPUT_CONTRACT_FAILED");
+    if (!audit.pass) throw new Error(`RHYTHM_OUTPUT_CONTRACT_FAILED: ${audit.issues.filter(i => i.severity === "error").map(i => `${i.segmentId ?? "film"}/${i.code}: ${i.detail}`).join("; ")}`);
     const reportFile = join(attemptDir, "rhythm-receipt.json");
     writeFileSync(reportFile, `${JSON.stringify({ schemaVersion: "workloom.rhythm-edit/v1", at: new Date().toISOString(),
       audit, originals, outputs, originalSpeed: 1, pictureAndAudioSameRanges: true, soundCueExecution: "unverified", qualityReviewPerformed: false }, null, 2)}\n`, "utf8");

@@ -224,7 +224,9 @@ export function planTransitions(options: TransitionPlanOptions): TransitionPlan 
     let reason = "";
     let scale = 1;
 
-    if (declaredIntent && declaredIntent !== "cut") {
+    // An explicit cut is a decision, even at a scene boundary.
+    if (declaredIntent === "cut") continue;
+    if (declaredIntent) {
       intent = declaredIntent;
       source = "declared";
       reason = `脚本声明 transitionIn=${declaredIntent}`;
@@ -241,14 +243,14 @@ export function planTransitions(options: TransitionPlanOptions): TransitionPlan 
       advisories.push(`切点 ${index}（${previous.segmentId}→${current.segmentId}）意图 ${intent} 无默认映射，已按硬切处理。`);
       continue;
     }
+    if (timing.type === null) {
+      advisories.push(`切点 ${index}（${previous.segmentId}→${current.segmentId}）意图 ${intent} 要求硬切（编辑技法），保持帧精确拼接。`);
+      continue;
+    }
     const direction = directionOf(declared);
     const explicitType = explicitEngineType(declared);
     const engineType = explicitType
       ?? (direction && timing.directions ? timing.directions[direction] ?? timing.type : timing.type);
-    if (engineType === null) {
-      advisories.push(`切点 ${index}（${previous.segmentId}→${current.segmentId}）意图 ${intent} 要求硬切（编辑技法），保持帧精确拼接。`);
-      continue;
-    }
 
     const headroom = Math.min(
       maxSeconds,

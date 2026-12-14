@@ -249,7 +249,8 @@ export function validateEditTimeline(timeline: EditTimeline): TimelineValidation
       add(`segment.duration:${segment.segmentId}`, false, true, `片段 ${segment.segmentId} 声明时长 ${segment.durationSeconds}s 与源轨换算 ${round(duration)}s 不符`,
         { segmentId: segment.segmentId, field: "durationSeconds", action: `改为 ${round(duration)}s`, severity: "hard" });
     }
-    if (duration < MIN_SEGMENT_SECONDS) {
+    // Decimal source offsets such as 20.4 - 20 can round just below the 0.4 s boundary.
+    if (duration < MIN_SEGMENT_SECONDS - 1e-9) {
       add(`segment.minLength:${segment.segmentId}`, false, true, `片段 ${segment.segmentId} 时长 ${round(duration)}s 低于下限 ${MIN_SEGMENT_SECONDS}s`,
         { segmentId: segment.segmentId, field: "sourceOut", action: `延长至 ≥${MIN_SEGMENT_SECONDS}s 或改用其他素材`, severity: "hard" });
     }

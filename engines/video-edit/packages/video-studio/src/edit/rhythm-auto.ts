@@ -1,6 +1,6 @@
 /** Reserve evidenced short shots before auto body planning; compile on the original requested duration. */
 import { planAutoTimeline, type AutoPlanResult } from './auto-plan.js';
-import { compileRhythmDirection, assertRhythmStory, type RhythmStory, type RhythmAnalysis, type RhythmMusic, type DirectedTimeline } from './rhythm-director.js';
+import { compileRhythmDirection, reserveRhythmShots, assertRhythmStory, type RhythmStory, type RhythmAnalysis, type RhythmMusic, type DirectedTimeline } from './rhythm-director.js';
 import { validateEditTimeline } from './timeline.js';
 
 /** Shorten only unprotected tails. Complete protected intervals remain intact and at 1x. */
@@ -45,27 +45,7 @@ export function planAutoRhythm(input: Parameters<typeof planAutoTimeline>[0], op
   const story=options.story??{},request=story.rhythm??{},mode=request.mode??'auto';
   const ends=(['opening','ending'] as const).filter(end=>mode==='bookends'||mode===end||mode==='auto'&&request[end]
     &&request[end]!.energy>=0.6&&(end==='opening'?['hook','preview','action']:['recap','payoff','action']).includes(request[end]!.purpose));
-  const count=request.clipCount??3,clipSeconds=request.clipSeconds??0.8;
-  const reserved:Record<string,string[]>={},selected=new Set<string>();
-  let reservedEnds=0;
-  for(const end of ends){
-    const candidates=input.sources.flatMap(source=>{
-      const analysis=options.analyses?.find(a=>a.asset?.sha256===source.sha256);
-      if(analysis?.asset?.rights?.status!=='cleared'||!analysis.asset.rights.declaredUsage?.includes('timeline-source'))return [];
-      return (analysis.shots??[]).filter(shot=>shot.shotId&&shot.editing?.rhythm?.eligibleFor?.includes(end)
-        &&shot.editing.rhythm.speechReviewed===true&&shot.editing.rhythm.actionReviewed===true
-        &&(shot.confidence??0)>=0.7&&shot.quality?.usable!==false&&shot.evidence?.length
-        &&shot.editing.rhythm.safeRanges?.some(r=>r.outSeconds-r.inSeconds>=clipSeconds)
-        &&!shot.editing.rhythm.mustKeep?.length
-        &&!selected.has(source.sourceId+':'+shot.shotId)).map(shot=>({sourceId:source.sourceId,shotId:shot.shotId!,score:shot.quality?.score??0.5}));
-    }).sort((a,b)=>b.score-a.score||a.shotId.localeCompare(b.shotId));
-    if(candidates.length<count)continue;
-    for(const shot of candidates.slice(0,count)){
-      (reserved[shot.sourceId]??=[]).push(shot.shotId);selected.add(shot.sourceId+':'+shot.shotId);
-    }
-    reservedEnds++;
-  }
-  const reservedSeconds=reservedEnds*count*clipSeconds;
+  const {reserved,reservedSeconds}=reserveRhythmShots(input.sources,options.analyses??[],request,ends,input.target.fps,options.music);
   const band=request.durationBand??{minSeconds:input.target.durationSeconds*0.95,maxSeconds:input.target.durationSeconds*1.05};
   const build=(reserve:boolean)=>{
     const plan=planAutoTimeline({...input,target:{...input.target,durationSeconds:Math.max(1.5,input.target.durationSeconds-(reserve?reservedSeconds:0))},

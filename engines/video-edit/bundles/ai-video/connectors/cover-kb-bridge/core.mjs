@@ -583,7 +583,7 @@ export function enrichCoverHints(kb, options = {}) {
     } else {
       notes.push(`THEME-001 未收录题材「${theme}」——未注入题材映射（不硬凑近似条目）`);
     }
-  } else {
+  } else if (hookBias.length || options.platformOnlyOnMiss !== true) {
     const hooks = hookShortlist(kb, hookBias);
     const picked = hooks.slice(0, 2).map((h) => `${h.id}（${h.structure}）`).join("、");
     if (picked) {
@@ -625,13 +625,15 @@ export function inferTheme(kb, text) {
   const haystack = String(text ?? "");
   if (!haystack.trim()) return null;
   const themes = listThemes(kb);
+  // “记录”“生活”也常出现在文化纪录片的创作目的中，不能据此推断为人物日记。
   const lexicon = {
+    "文化诗词": ["文化诗词", "古诗", "诗词", "宋词", "唐诗", "诗文", "绝句", "律诗", "诗意短片", "诗画", "山水诗"],
     "知识科普": ["科普", "知识", "原理", "为什么", "讲解", "干货", "教程"],
     "美食": ["美食", "探店", "菜", "吃", "厨房", "味道", "火锅", "咖啡", "早餐"],
     "旅行风光": ["旅行", "风光", "景点", "地标", "城市", "古城", "山水", "打卡"],
     "剧情": ["剧情", "短剧", "故事", "反转", "情感"],
     "带货": ["带货", "种草", "产品", "促销", "折扣", "好物"],
-    "Vlog": ["vlog", "日常", "记录", "生活"],
+    "Vlog": ["vlog", "我的日常", "日常生活", "生活日记", "日常记录", "生活记录"],
     "测评": ["测评", "评测", "对比", "避坑", "值不值"],
     "母婴": ["母婴", "宝宝", "亲子", "宠物", "萌宠"]
   };
@@ -639,8 +641,9 @@ export function inferTheme(kb, text) {
   for (const [theme, words] of Object.entries(lexicon)) {
     const matched = words.filter((w) => haystack.toLowerCase().includes(w.toLowerCase()));
     if (matched.length === 0) continue;
-    const themeKey = themes.find((t) => t.startsWith(theme)) ?? theme;
-    const score = matched.length;
+    const themeKey = themes.find((t) => t.startsWith(theme));
+    if (!themeKey) continue;
+    const score = matched.length + (theme === "文化诗词" ? 2 : 0);
     if (!best || score > best.score) best = { theme: themeKey, score, matched };
   }
   return best ? { theme: best.theme, matched: best.matched, themes } : null;

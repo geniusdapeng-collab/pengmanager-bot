@@ -420,8 +420,11 @@ export class VideoMediaEngine {
     }
     await walk(finalDir);
 
+    // Only the current post worker can issue a review. Never rediscover stale siblings.
+    const summary = JSON.parse(post.stdout.slice(post.stdout.lastIndexOf("\n{") + 1));
     const receipt = {
       schemaVersion: "pengstack.media-render/v1",
+      review: summary.review ?? null,
       jobId,
       status: "succeeded",
       title,
