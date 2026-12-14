@@ -124,11 +124,15 @@ describe("cumulative frame placement", () => {
     expect(Math.abs(result.durationSeconds - 3.06)).toBeLessThan(1 / 30);
     result.cutTimesSeconds.forEach((cut, i) => expect(Math.abs(cut - 0.51 * (i + 1))).toBeLessThan(1 / 30));
     const file = join(root, "cut.mp4");
-    execFileSync(process.execPath, ["--import", "tsx", "scripts/tools/compose-film.mts", "--clips", result.clips.join(","),
-      "--out", file, "--width", "160", "--height", "90", "--fps", "30", "--color", "none", "--fade", "0"], { timeout: 60_000 });
-    const composed = JSON.parse(readFileSync(join(root, "cut.av-sync.json"), "utf8"));
-    expect(composed.timelineSeconds).toEqual(result.actualDurationsSeconds);
-    expect(composed.retimeFactor).toBe(1);
+    // BOT ships its offline editor without the standalone composer CLI.
+    // Join the actual video tracks on their frame counts, independent of AAC padding.
+    const inputs = result.clips.flatMap(clip => ["-i", clip]);
+    const streams = result.clips.map((_, i) => "[" + i + ":v:0]").join("");
+    execFileSync(ffmpeg, ["-v", "error", "-nostdin", "-n", ...inputs, "-filter_complex",
+      streams + "concat=n=" + result.clips.length + ":v=1:a=0[cut]", "-map", "[cut]", "-an",
+      "-r", "30", "-c:v", "libx264", "-pix_fmt", "yuv420p", file], { timeout: 60_000 });
+    expect(rhythmMediaFacts(file, ffprobe).videoFrames).toBe(92);
+    expect(result.clips.map(clip => rhythmMediaFacts(clip, ffprobe).videoFrames! / 30)).toEqual(result.actualDurationsSeconds);
     const mixed = await executeRhythmSound({ plan: p, file, outputDir: root, ffmpeg, ffprobe });
     expect(rhythmMediaFacts(mixed.file, ffprobe).videoFrames).toBe(92);
   }, 90_000);
