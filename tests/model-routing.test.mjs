@@ -6,8 +6,12 @@ import { resolveScenePolicy } from "../src/model-routing/policy.mjs";
 import {
   DEEPSEEK_FLASH_CONTEXT_TOKENS,
   DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS,
+  TEXT_PRIMARY_MODEL,
+  TEXT_PRIMARY_REGISTRY_VERSION,
+  TOKENIZER_SOURCE,
 } from "../src/model-routing/registry.mjs";
 import { countTextTokens } from "../src/model-routing/tokenizer.mjs";
+import { DEEPSEEK_INPUT_TOKEN_BASIS } from "../engines/video-edit/packages/base/model-router/deepseek-window.mjs";
 
 const HASH = "a".repeat(64);
 
@@ -348,8 +352,14 @@ test("full-window scheduler serializes quality-critical calls", async () => {
   assert.equal(maximumActive, 1);
 });
 
-test("registry facts remain the documented model window", () => {
+test("registry facts remain the documented model window and 1214 release", () => {
   assert.equal(DEEPSEEK_FLASH_CONTEXT_TOKENS, 1_048_576);
   assert.equal(DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS, 393_216);
+  assert.equal(TEXT_PRIMARY_MODEL.officialModelId, "deepseek-flash");
+  assert.equal(TEXT_PRIMARY_MODEL.release, "DeepSeek-V4.1-Flash-1214");
+  assert.equal(TEXT_PRIMARY_REGISTRY_VERSION, "2026-12-14.1");
+  assert.equal(TOKENIZER_SOURCE,
+    "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json");
+  assert.equal(DEEPSEEK_INPUT_TOKEN_BASIS, "deepseek-v4.1-1214-public-prompt-plus-host-margin/v1");
   assert.equal(HASH.length, 64);
 });
