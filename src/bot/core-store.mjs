@@ -225,6 +225,25 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS recovered_journal (
     scope TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (scope, key)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS orca_threads (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, data TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS orca_messages (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    request_key TEXT NOT NULL, request TEXT NOT NULL, target TEXT NOT NULL, mode TEXT NOT NULL,
+    intent TEXT NOT NULL, text TEXT NOT NULL, response TEXT NOT NULL, created_at INTEGER NOT NULL,
+    UNIQUE (scope, owner_id, request_key)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS orca_messages_thread ON orca_messages(scope, owner_id, thread_id, created_at);
+  CREATE TABLE IF NOT EXISTS orca_plans (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL, target TEXT NOT NULL,
+    execution_role TEXT NOT NULL, objective TEXT NOT NULL, work_mode TEXT NOT NULL, claims TEXT NOT NULL,
+    time_zone TEXT NOT NULL, config TEXT NOT NULL, execution_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL, committed_at INTEGER, mandate_id TEXT, task_id TEXT, data TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS orca_plans_owner ON orca_plans(scope, owner_id, created_at);
 `;
 
 export function openStore(path, mode) {

@@ -17,6 +17,7 @@ const BROWSER_EMPTY = Object.freeze({ configured: false, stopped: false, targets
 const ID = '([A-Za-z0-9][A-Za-z0-9_.:@-]{0,159})';
 const MANDATE_PATH = new RegExp(`^/mandates/${ID}(?:/(outcomes|revoke|renew|run-today|news-site))?$`, 'u');
 const TASK_PATH = new RegExp(`^/tasks/${ID}(?:/(controls|events|decisions|owner-receipts|illustrations|revision-preview))?$`, 'u');
+const ORCA_PLAN_PATH = new RegExp(`^/orca/plans/${ID}/commit$`, 'u');
 const BROWSER_LEASE = new RegExp(`^/browser/leases/${ID}/(connect|release)$`, 'u');
 const NOTICE = new RegExp(`^/notifications/${ID}/ack$`, 'u');
 
@@ -193,6 +194,7 @@ export function createBotHttp({
         ownerTouches:row.counts.ownerTouches, publicVerified:row.counts.publicVerified }))).sort((a,b)=>b.periodEnd-a.periodEnd),
       outcomes, capabilities: core.listCapabilities(role), sources: sources?.list?.() ?? [],
       onboarding: describeOnboarding?.() ?? null,
+      orca: core.orcaHome?.(role) ?? null,
       dataMode: core.health(role).dataMode, now: clock(),
     };
   }
@@ -303,6 +305,11 @@ export function createBotHttp({
       sendJson(response, 200, path === '/dashboard' ? dashboard() : core.health(role));
       return;
     }
+    if (path === '/orca/home') {
+      method(request, 'GET');
+      sendJson(response, 200, core.orcaHome(role));
+      return;
+    }
     const mandate = MANDATE_PATH.exec(path);
     const task = TASK_PATH.exec(path);
     if (task?.[2] === 'revision-preview') {
@@ -351,6 +358,15 @@ export function createBotHttp({
     method(request, 'POST', 'PATCH', 'DELETE');
     sessions.requireCsrf(request, session);
     const input = writeInput(request, await parseJson(request));
+    if (path === '/orca/messages') {
+      method(request, 'POST');
+      return sendJson(response, 200, core.createOrcaMessage(input, role, selectQuickTaskClaims));
+    }
+    const orcaPlan = ORCA_PLAN_PATH.exec(path);
+    if (orcaPlan) {
+      method(request, 'POST');
+      return sendJson(response, 202, core.commitOrcaPlan(orcaPlan[1], input, role));
+    }
     if (path === '/quick-tasks') {
       method(request, 'POST');
       return sendJson(response, 202, core.createQuickTask(input, role, selectQuickTaskClaims));

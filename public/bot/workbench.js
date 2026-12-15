@@ -6,7 +6,7 @@ const content = document.querySelector("#content");
 const connection = document.querySelector("#connection");
 const message = document.querySelector("#global-message");
 const refreshButton = document.querySelector("#refresh");
-const views = new Set(["home", "mandates", "tasks", "browser"]);
+const views = new Set(["orca", "home", "mandates", "tasks", "browser"]);
 const dataTypes = { fixture: "隔离演练", real: "真实运行" };
 const states = {
   active: "有效", queued: "待执行", running: "执行中", paused: "已暂停", succeeded: "已完成",
@@ -50,6 +50,7 @@ const model = { session: null, dashboard: null, browser: null, view: null, viewe
 let refreshPromise;
 let editedForm;
 let quickFormCache;
+let orcaTargetChoice = "main";
 content.addEventListener("input", event => { editedForm = event.target.form; });
 
 const list = (value) => Array.isArray(value) ? value : [];
@@ -274,6 +275,7 @@ function showHome(data) {
       node("div", {}, node("h1", {}, "经营成果"),
         node("p", {}, next ? `下次已排运行 · ${date(next.nextRunAt ?? next.next_run_at)}` : "在这里查看已核验的交付、接下来要做的事，以及确需你处理的提醒。")),
       navigateLink("查看委托", "mandates", "button")),
+    orcaHomePanel(data.orca),
     quickTaskPanel(),
     node("div", { class: "stats", "aria-label": "当前经营记录" }, stats.map(([name, value]) =>
       node("div", { class: "stat" }, node("span", {}, name), node("strong", {}, String(value))))),
@@ -295,6 +297,208 @@ function showHome(data) {
     weeklyReports(data),
     renderDetail("周报依据"),
   ].filter(Boolean);
+}
+
+function orcaBudgetText(plan) {
+  const budget = plan?.budget;
+  if (!budget || !Number.isFinite(budget.limitMinor)) return "";
+  const amount = Number((budget.limitMinor / 100).toFixed(2));
+  return budget.currency === "CNY" ? `${amount} 元` : `${amount} ${label(budget.currency)}`;
+}
+
+function orcaIntervalText(plan) {
+  if (plan?.intervalMs === null || plan?.intervalMs === undefined) return "一次性";
+  if (plan.intervalMs % 86400000 === 0) return `每 ${plan.intervalMs / 86400000} 天`;
+  if (plan.intervalMs % 3600000 === 0) return `每 ${plan.intervalMs / 3600000} 小时`;
+  return "按周期";
+}
+
+function orcaTaskEntry(task) {
+  const id = identifier(task);
+  return item(label(task.title) || id, label(task.evidenceNote) || date(task.deadlineAt), namedState(task.state),
+    id ? node("div", { class: "actions" }, button("看任务", async () => {
+      location.hash = "tasks";
+      await openDetail(`/tasks/${encodeURIComponent(id)}`, "任务详情", id);
+    })) : null);
+}
+
+function orcaPlanCard(plan) {
+  const terms = [
+    plan.executionRoleLabel ? `交给${label(plan.executionRoleLabel)}` : null,
+    label(plan.workModeLabel) || null,
+    orcaIntervalText(plan),
+    plan.budget ? `预算上限 ${orcaBudgetText(plan)}` : null,
+  ].filter(Boolean).join(" · ");
+  const actions = [];
+  if (plan.state === "draft" && plan.canCommit !== false) {
+    actions.push(button(`确认交给${label(plan.executionRoleLabel) || "编辑"}`, async () => {
+      await http(`/orca/plans/${encodeURIComponent(plan.id)}/commit`, {}, { version: plan.version });
+      await refresh();
+      showMessage("计划已确认，任务已创建。");
+    }, "button"));
+  } else if (plan.taskId) {
+    actions.push(button("查看任务", async () => {
+      location.hash = "tasks";
+      await openDetail(`/tasks/${encodeURIComponent(plan.taskId)}`, "任务详情", plan.taskId);
+    }));
+  }
+  return node("div", { class: "orca-plan" },
+    node("div", { class: "orca-plan-head" },
+      node("strong", {}, plan.state === "draft" ? "待确认计划" : "已确认计划"),
+      node("span", { class: "tag" }, label(plan.stateLabel) || namedState(plan.state))),
+    node("p", { class: "description" }, label(plan.objective)),
+    node("p", { class: "evidence" }, terms),
+    node("p", { class: "description" }, plan.state === "draft"
+      ? "确认前不会创建任务、授权或费用；确认后由现有审核、费用和发布边界执行。"
+      : "已按确认创建任务；后续仍受现有审核、费用和发布边界约束。"),
+    actions.length ? node("div", { class: "actions" }, actions) : null);
+}
+
+function orcaPreflightCard(preflight) {
+  if (preflight.state === "ready") {
+    return node("div", { class: "orca-preflight" },
+      node("strong", {}, "视频只读预检"),
+      node("p", { class: "description" }, `全片 ${preflight.requestedDurationSec} 秒 · 未启动 · 未获生产授权 · 未完成`),
+      node("p", { class: "evidence" }, "这次没有创建任务、扣费或启动渲染。正式制作仍需单独授权。"));
+  }
+  return node("div", { class: "orca-preflight" },
+    node("strong", {}, "视频预检需要补充"),
+    node("p", { class: "description" }, label(preflight.message) || "请补充明确的全片时长。"));
+}
+
+function orcaMessage(message) {
+  const tasks = list(message.tasks);
+  return node("article", { class: "orca-message" },
+    node("div", { class: "orca-message-head" },
+      node("strong", {}, `你 → ${label(message.targetLabel) || label(message.target) || "主 Bot"}`),
+      node("time", {}, date(message.createdAt))),
+    node("p", { class: "orca-reply" }, label(message.reply)),
+    message.plan ? orcaPlanCard(message.plan) : null,
+    message.videoPreflight ? orcaPreflightCard(message.videoPreflight) : null,
+    tasks.length ? node("ul", { class: "list orca-task-list" }, tasks.map(orcaTaskEntry)) : null);
+}
+
+function orcaConversationPanel(orca) {
+  const roles = list(orca?.roles);
+  const options = roles.length ? roles : [{ id: "main", label: "主 Bot", summary: "", allowedModes: ["auto", "query", "discuss", "plan", "video_preflight"] }];
+  const target = node("select", { name: "orcaTarget" }, options.map(role => node("option", { value: role.id }, label(role.label) || role.id)));
+  target.value = options.some(role => role.id === orcaTargetChoice) ? orcaTargetChoice : options[0].id;
+  orcaTargetChoice = target.value;
+  const roleNote = node("p", { class: "description" });
+  const objective = node("textarea", {
+    name: "orcaText", required: "", maxlength: "1600", rows: "3", autocomplete: "off",
+    placeholder: "例如：上周那篇采购短文写到哪了？ / 给这期写一篇私稿（先出计划） / 把这篇做成45秒视频，先别发布",
+  });
+  const send = node("button", { class: "button", type: "submit", name: "orcaMode", value: "auto" }, "发送");
+  const planButton = node("button", { class: "quiet", type: "submit", name: "orcaMode", value: "plan" }, "只出计划");
+  const form = node("form", { class: "form orca-form", autocomplete: "off" },
+    node("div", { class: "two" }, field("交给谁", target), node("div", { class: "orca-role-note" }, roleNote)),
+    field("这次想问 / 想做什么", objective, "发送只读或预检；编辑先生成待确认计划；任何任务都要再确认。"),
+    node("div", { class: "actions" }, send, planButton));
+
+  function selectedRole() {
+    return options.find(role => role.id === target.value) ?? options[0];
+  }
+  function syncTarget() {
+    const role = selectedRole();
+    orcaTargetChoice = role.id;
+    roleNote.textContent = label(role.summary);
+    planButton.disabled = !list(role.allowedModes).includes("plan");
+  }
+  target.addEventListener("change", syncTarget);
+  syncTarget();
+
+  const messages = list(orca?.messages);
+  const log = node("div", { class: "orca-thread", "aria-label": "主 Bot 对话记录" });
+  if (messages.length) {
+    for (const message of messages) log.append(orcaMessage(message));
+  } else {
+    log.append(empty("还没有对话", "先查一项任务，或让主 Bot 列一份待确认计划。"));
+  }
+  window.setTimeout(() => { if (log.isConnected) log.scrollTop = log.scrollHeight; }, 0);
+
+  let pending = null;
+  let sending = false;
+  function setSending(value) {
+    sending = value;
+    send.disabled = value;
+    planButton.disabled = value || !list(selectedRole().allowedModes).includes("plan");
+    objective.readOnly = value;
+    target.disabled = value;
+  }
+  objective.addEventListener("input", () => {
+    objective.setCustomValidity("");
+  });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (sending) return;
+    const text = objective.value.trim();
+    if (!text) {
+      objective.setCustomValidity("请先写下想问或想做的事。");
+      objective.reportValidity();
+      return;
+    }
+    const mode = event.submitter?.value === "plan" && !planButton.disabled ? "plan" : "auto";
+    const signature = JSON.stringify([target.value, mode, text]);
+    if (!pending || pending.signature !== signature) pending = { signature, key: crypto.randomUUID() };
+    showMessage("");
+    setSending(true);
+    try {
+      await http("/orca/messages", { text, target: target.value, mode, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" },
+        { idempotencyKey: pending.key });
+      pending = null;
+      await refresh();
+    } catch (error) {
+      showMessage(error.message, true);
+    } finally {
+      if (form.isConnected) setSending(false);
+    }
+  });
+
+  return panel("主 Bot 对话", node("div", { class: "stack" }, log, form));
+}
+
+function orcaQueuePanel(orca) {
+  const sections = orca?.sections ?? {};
+  const emptyLine = (title, text) => empty(title, text);
+  return [
+    panel("需要你处理", feed(list(sections.needsYou), orcaTaskEntry, emptyLine("当前没有等待你处理的任务", "原任务出现需要本人决定、补材料或接手的记录时，会显示在这里。"))),
+    panel("等待系统", feed(list(sections.waiting), orcaTaskEntry, emptyLine("当前没有等待系统的任务", "排队、执行中和待对账的任务会显示在这里。"))),
+    panel("已有成果", feed(list(sections.delivered), orcaTaskEntry, emptyLine("暂无已完成记录", "已完成或部分完成的任务会显示在这里。"))),
+  ];
+}
+
+function orcaRolesPanel(roles) {
+  const rows = list(roles);
+  if (!rows.length) return null;
+  return panel("岗位与权限圈", node("div", { class: "orca-roles" }, rows.map(role => node("div", { class: "orca-role" },
+    node("h3", {}, label(role.label)),
+    node("p", { class: "description" }, label(role.summary)),
+    node("p", { class: "evidence" }, `可以做：${list(role.can).map(label).join("、")}`),
+    node("p", { class: "evidence" }, `不授予：${list(role.cannot).map(label).join("、")}`)))));
+}
+
+function orcaHomePanel(orca) {
+  if (!orca) return null;
+  const counts = orca.counts ?? {};
+  const element = panel("主 Bot · 只读入口", node("div", { class: "stack" },
+    node("p", { class: "description" }, `需要你 ${counts.needsYou ?? 0} 件 · 等待系统 ${counts.waiting ?? 0} 件 · 已有成果 ${counts.delivered ?? 0} 件`),
+    node("p", { class: "description" }, "查进度、讨论、先出计划；确认前不创建任务，也不会自动发布。"),
+    node("div", { class: "actions" }, navigateLink("打开主 Bot", "orca", "button"))));
+  element.classList.add("orca-home-panel");
+  return element;
+}
+
+function showOrca(data) {
+  const orca = data?.orca;
+  if (!orca) return [heading("主 Bot", "当前部署尚未提供主 Bot 入口。")];
+  return [
+    heading("主 Bot", "先查、先讨论、先出计划；确认前不会创建任务。"),
+    node("div", { class: "columns" },
+      node("div", { class: "stack" }, orcaConversationPanel(orca)),
+      node("div", { class: "stack" }, ...orcaQueuePanel(orca))),
+    orcaRolesPanel(orca.roles),
+  ];
 }
 
 function weeklyReports(data) {
@@ -1247,7 +1451,7 @@ function render() {
     return;
   }
   const data = model.dashboard;
-  const viewsByName = { home: showHome, mandates: showMandates, tasks: showTasks, browser: showBrowser };
+  const viewsByName = { orca: showOrca, home: showHome, mandates: showMandates, tasks: showTasks, browser: showBrowser };
   content.replaceChildren(...viewsByName[view](data).filter(Boolean));
 }
 

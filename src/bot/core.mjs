@@ -9,6 +9,7 @@ import {
 import { DRAFT_CONTINUATION_ACTION, DRAFT_CONTINUATION_KEY, isSettledProviderResponse, isSettledTruncatedResponse } from "./draft-continuation.mjs";
 import { parseStrictJson } from '../domain/strict-json.mjs';
 import { createEffectService } from './core-effects.mjs';
+import { createOrcaMode } from './orca-mode.mjs';
 import { NEWS_BRIEF_GOAL, intentOutcomes, newsBriefContract, quickMandate, quickTaskRequest } from './quick-task.mjs';
 
 import { isPrivateNewsTask } from './news-scoped-facts.mjs';
@@ -1796,10 +1797,11 @@ export function createBotCore({
   }
 
   const { restoreEffectEntry, effectView, budgetView, contentCostAuthorized, releaseGeoTask, releaseGeoMandate, ...effectApi } = effects;
-  return {
+  const api = {
     close: store.close, health, previewMandate, createMandate, createQuickTask, listMandates, getMandate, renewMandate, revokeMandate, configureNewsSite,
     ingestEvent, tick, runToday, createTask, listTasks, getTask, listEvents, listProjectEvents, controlTask, recordBrowserHandoff, outcomes,
     claim, heartbeat, checkpoint, authorizeNewsDiscovery, report, recordException, listNotifications, ackNotification,
     restoreJournal, completeRecovery, ...effectApi,
   };
+  return { ...api, ...createOrcaMode({ store, now, dataMode: mode, core: api, assertOperational }) };
 }
