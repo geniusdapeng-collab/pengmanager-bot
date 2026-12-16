@@ -12,6 +12,7 @@ import { checkAllowance, codexSubscription, subscriptionCalls } from '../src/bot
 import { hash } from '../src/bot/core-store.mjs';
 import { digest } from '../src/bot/files.mjs';
 import { privateManuscript } from '../src/bot/owner-manuscript.mjs';
+import { checkRevisionPlan } from '../src/bot/local-manuscript.mjs';
 
 const title = '项目进度检查';
 const url = 'https://docs.sample.org/guide';
@@ -390,6 +391,20 @@ async function localWritingCase(t) {
     write: { model: 'local/editor', weights: digest('editor') }, review: { model: 'local/reader', weights: digest('reader') } };
   return { run, host, grant, task, cost };
 }
+
+test('only matching digests may contain phone-like digit runs in revision plans', () => {
+  const base = 'a'.repeat(22) + '13800138000' + 'f'.repeat(31);
+  const reviewRef = base.replaceAll('f','c');
+  const plan = { base, feedback: 'Clarify the scope.', sections: [{ instruction: 'Check this paragraph.' }] };
+  checkRevisionPlan(plan, base);
+  checkRevisionPlan({ ...plan, reviewRef }, base, reviewRef);
+  for (const changed of [{ base: reviewRef }, { reviewRef: base }, { extra: 'ignored' }, { feedback: base },
+    { sections: [{ instruction: reviewRef }] }, { sections: [{ omit: [base] }] }]) {
+    assert.throws(() => checkRevisionPlan({ ...plan, reviewRef, ...changed }, base, reviewRef), { code: 'LOCAL_MANUSCRIPT_BLOCKED' });
+  }
+  assert.throws(() => checkRevisionPlan({ ...plan, base: 'short' }, 'short'));
+  assert.throws(() => checkRevisionPlan({ ...plan, reviewRef }, base));
+});
 
 integration('owner can bind an offline reading copy to a failed writer without replaying either remote call', async t => {
   const { run, host, grant, task, cost } = await localWritingCase(t);

@@ -14,6 +14,19 @@ function check(value) {
   if (!value) fail(409, 'LOCAL_MANUSCRIPT_BLOCKED', 'Check the local profile, original dispatch and local records.');
 }
 
+// Only the two exact receipt digests are machine metadata. User-authored
+// feedback, section instructions and omissions still undergo the normal scan.
+export function checkRevisionPlan(plan, previousHash, reviewedHash) {
+  const proof = reviewedHash !== undefined;
+  check(plan && Object.keys(plan).every(key => ['base','feedback','sections'].includes(key) ||
+    (proof && key === 'reviewRef')) && typeof plan.base === 'string' && sha.test(plan.base) &&
+    plan.base === previousHash && (!proof || (typeof plan.reviewRef === 'string' &&
+      sha.test(plan.reviewRef) && plan.reviewRef === reviewedHash)) &&
+    typeof plan.feedback === 'string' && plan.feedback.trim().length >= 10 && plan.feedback.length <= 2000 &&
+    Array.isArray(plan.sections) && plan.sections.length && plan.sections.length <= 16 &&
+    !editorialSensitiveFindings({ feedback: plan.feedback, sections: plan.sections }).length);
+}
+
 function offline({ python, directory, weights, prompt, home }) {
   check(process.platform === 'darwin' && isAbsolute(python) && isAbsolute(directory));
   for (const file of [python, directory, script]) {
@@ -122,17 +135,17 @@ export async function localManuscript({ grant, material, root, get, save, read, 
     let previous = { ...stored, author }, parts;
     for (const [index, plan] of revisions.entries()) {
       const version = index + 1;
-      check(plan.base === previous.contentHash && typeof plan.feedback === 'string' && plan.feedback.trim().length >= 10 &&
-        plan.feedback.length <= 2000 && Array.isArray(plan.sections) && plan.sections.length && plan.sections.length <= 16 &&
-        !editorialSensitiveFindings(plan).length);
-      const sections = plan.sections;
       const proof = version === 3;
+      let reviewedHash;
       if (proof) {
-        check(get('local-review-2-complete') && sha.test(plan.reviewRef));
+        check(get('local-review-2-complete'));
         const audit = await perform('review', questionsFor(parts), previous.contentHash, 2);
-        check(plan.reviewRef === audit.evidenceRef && audit.model !== previous.author.model &&
-          sections.length === parts.length && sections.filter(row => row.keep !== true).length <= 6);
+        check(audit.model !== previous.author.model && sha.test(audit.evidenceRef));
+        reviewedHash = audit.evidenceRef;
       }
+      checkRevisionPlan(plan, previous.contentHash, reviewedHash);
+      const sections = plan.sections;
+      if (proof) check(sections.length === parts.length && sections.filter(row => row.keep !== true).length <= 6);
       const prompts = [], pending = [];
       const ordered = sections.map((section, i) => {
         if (section.keep === true) {
