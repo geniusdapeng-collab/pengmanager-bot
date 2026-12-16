@@ -70,3 +70,5 @@
 1. local.offlineOnly 设为 true，parentRequestHash 指向订阅编辑原意图的 requestHash，python 为解释器绝对路径。local.write 与 local.review 分别提供 model、directory 和 weights，依次为模型标识、模型目录绝对路径和权重 SHA-256。两个模型标识及权重摘要必须不同。可选 brief 限 1600 字符。执行 write 后，原始回复与标题、来源组成的正文分别保存。
 2. 发现问题时，在 local.revisions 末尾追加一项。base 为前版 contentHash，feedback 为 10 至 2000 字符的编辑意见。sections 按顺序列出 1 至 16 段，每段提供 format（paragraph、heading 或 quote）、instruction（10 至 1200 字符的修订要求）和 sources（从 1 开始的页号、摘录号二元组数组）。纯示例的数组留空。修订仅生成段落，BOT 根据引用补上来源编号。第二次修订可用 `{"keep":true}` 原样保留上一版相同位置的段落。最多两次，旧记录不覆盖。使用 revise 运行，随后用 read 复核。
 3. 对修订稿使用 review 按段独立审读，核对 review.snapshotHash 与正文 contentHash。审读意见只供参考，不能充当来源审核、正式批准或结算依据。保留各版配置，旧版可以用对应的配置读取。改变已绑定的指令、权重或材料时停止。失败或回执不完整时检查原记录，禁止删单后重发。
+
+两次修订结束且第二版已有独立审读回执后，所有者如果明确要求定点校订，可单独授权一次校样。在 manuscriptGrant 中启用 proof，在 local.proof 填写第二版的 base、对应的 reviewRef（review.evidenceRef）、feedback 和同样数量的 sections。执行 revise、read，再独立执行 review。校样最多改六段，段落顺序、格式和来源范围不变。保留段使用 keep，要删节时可用 omit 数组指定段内唯一出现的原片段，最多四处且至少保留原段一半。至少一段须由原编辑模型根据指令修订。不接受外部替换正文。校样保存为第 3 版，绑定原审读回执，仍然只供所有者阅读。
