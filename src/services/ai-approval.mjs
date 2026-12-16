@@ -104,6 +104,9 @@ export function verifyAiApprovalWorkOrder(input) {
   return rebuilt;
 }
 
+// Other review profiles may share the decision grammar. A verdict alone is
+// never a provider receipt, a signed approval or a grant to publish.
+export { verdict as validateApprovalVerdict };
 function verdict(value, order) {
   const codes = Object.keys(order.criteria);
   assert(exact(value, ["decision", "findings", "rationale"]) && DECISIONS.has(value.decision)
