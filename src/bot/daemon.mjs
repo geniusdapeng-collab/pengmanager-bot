@@ -98,6 +98,15 @@ export function createDaemon({ core, operations, sources, ctx, meter, notify, pu
     for (const worker of workers) launch(worker.actor.actorId, () => work(worker));
   }
   return {
+    // A dedicated deployment can bind its in-process runner before the first
+    // lease. The HTTP API cannot install executable dispatch policy.
+    useArticleDesk(runner) {
+      if (operations.mode !== "real" || dedicated || closing || timer || running.size || lastTick ||
+          runStep !== runBotStep || typeof runner !== "function") {
+        throw new Error("A dedicated article desk must be configured before real dispatch.");
+      }
+      runStep = runner;
+    },
     health() { return { ready: !closing && lastTick > 0 && Date.now() - lastTick <= Math.max(15000, 4*tickMs), lastTick }; },
     start() { if (!timer && !closing) { pulse(); timer = setInterval(pulse, tickMs); } },
     async drainOnce() { pulse(); await Promise.all([...running.values()]); },
