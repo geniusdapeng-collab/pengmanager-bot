@@ -12,6 +12,7 @@ import { checkAllowance, codexSubscription, subscriptionCalls } from '../src/bot
 import { hash } from '../src/bot/core-store.mjs';
 import { digest } from '../src/bot/files.mjs';
 import { privateManuscript } from '../src/bot/owner-manuscript.mjs';
+import { checkRevisionPlan } from '../src/bot/local-manuscript.mjs';
 
 const title = '项目进度检查';
 const url = 'https://docs.sample.org/guide';
@@ -391,6 +392,20 @@ async function localWritingCase(t) {
   return { run, host, grant, task, cost };
 }
 
+test('only matching digests may contain phone-like digit runs in revision plans', () => {
+  const base = 'a'.repeat(22) + '13800138000' + 'f'.repeat(31);
+  const reviewRef = base.replaceAll('f','c');
+  const plan = { base, feedback: 'Clarify the scope.', sections: [{ instruction: 'Check this paragraph.' }] };
+  checkRevisionPlan(plan, base);
+  checkRevisionPlan({ ...plan, reviewRef }, base, reviewRef);
+  for (const changed of [{ base: reviewRef }, { reviewRef: base }, { extra: 'ignored' }, { feedback: base },
+    { sections: [{ instruction: reviewRef }] }, { sections: [{ omit: [base] }] }]) {
+    assert.throws(() => checkRevisionPlan({ ...plan, reviewRef, ...changed }, base, reviewRef), { code: 'LOCAL_MANUSCRIPT_BLOCKED' });
+  }
+  assert.throws(() => checkRevisionPlan({ ...plan, base: 'short' }, 'short'));
+  assert.throws(() => checkRevisionPlan({ ...plan, reviewRef }, base));
+});
+
 integration('owner can bind an offline reading copy to a failed writer without replaying either remote call', async t => {
   const { run, host, grant, task, cost } = await localWritingCase(t);
   const local = grant.local;
@@ -451,6 +466,30 @@ integration('owner can bind an offline reading copy to a failed writer without r
   assert.equal(finalCopy.review, null);
   assert.equal(batches, 3);
   assert.deepEqual(await privateManuscript(host, 'read', batch), finalCopy);
+  const proof = { base: finalCopy.contentHash, feedback: 'Remove the trailing identifier and clarify the instruction.',
+    sections: [{ omit: ['01'] }, { instruction: 'Check the evidence location.', format: 'quote', sources: [] }] };
+  local.proof = proof;
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  grant.proof = true;
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  delete local.proof;
+  const audited = await privateManuscript(host, 'review', batch);
+  local.proof = proof;
+  proof.reviewRef = digest('not the original audit');
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  proof.reviewRef = audited.review.evidenceRef;
+  proof.sections[0].omit = ['missing'];
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  proof.sections[0].omit = ['01'];
+  const corrected = await privateManuscript(host, 'revise', batch);
+  assert.equal(corrected.version, 3);
+  assert.equal(corrected.reviewRef, audited.review.evidenceRef);
+  assert.equal(corrected.parts[0].content, finalCopy.parts[0].content.slice(0,-2));
+  assert.deepEqual(await privateManuscript(host, 'read', batch), corrected);
+  const advice = await privateManuscript(host, 'review', batch);
+  assert.equal(advice.review.snapshotHash, corrected.contentHash);
+  assert.equal(advice.publishable, false);
+  assert.equal(batches, 6);
   assert.deepEqual(run.task(), task);
   assert.deepEqual(run.costs(), [cost]);
   grant.local.write.weights = digest('substitute');
