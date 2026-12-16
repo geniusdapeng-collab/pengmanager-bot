@@ -421,6 +421,36 @@ integration('owner can bind an offline reading copy to a failed writer without r
   assert.equal(checked.review.advisoryOnly, true);
   assert.equal(checked.sourceStatus, 'unapproved');
   assert.deepEqual(await privateManuscript(host, 'review', client), checked);
+  const revisions = local.revisions = [{ base: copy.contentHash, feedback: 'Explain what to check in more detail.',
+    sections: [{ instruction: 'Explain the status to the owner.', format: 'paragraph', sources: [[1,1]] },
+      { instruction: 'Provide a short instruction.', format: 'quote', sources: [] }] }];
+  let batches = 0;
+  const batch = { async offline({ weights, prompt }) {
+    batches++;
+    const sections = prompt.map((_, i) => ({ text: '检查时间线和状态。'.repeat(42) + i + batches, input_tokens: 23, output_tokens: 14 }));
+    return { weights, runtime: 'test', usage: { input_tokens: sections.length * 23, output_tokens: sections.length * 14 },
+      text: sections.map(row => row.text).join('\n\n'), sections };
+  } };
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  grant.revise = true;
+  revisions[0].base = 'changed';
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  revisions[0].base = copy.contentHash;
+  const revised = await privateManuscript(host, 'revise', batch);
+  assert.equal(revised.priorHash, copy.contentHash);
+  assert.equal(revised.publishable, false);
+  assert.equal(revised.contentHash, digest(revised.body));
+  assert.deepEqual(await privateManuscript(host, 'read', batch), revised);
+  const revisedReview = await privateManuscript(host, 'review', batch);
+  assert.equal(revisedReview.review.snapshotHash, revised.contentHash);
+  assert.equal(revisedReview.review.sections.length, 2);
+  revisions.push({ base: revised.contentHash, feedback: 'Shorten the quote to one line.',
+    sections: [{ keep: true }, { instruction: 'Use a one line quote.', format: 'quote', sources: [] }] });
+  const finalCopy = await privateManuscript(host, 'revise', batch);
+  assert.deepEqual(finalCopy.parts[0], revised.parts[0]);
+  assert.equal(finalCopy.review, null);
+  assert.equal(batches, 3);
+  assert.deepEqual(await privateManuscript(host, 'read', batch), finalCopy);
   assert.deepEqual(run.task(), task);
   assert.deepEqual(run.costs(), [cost]);
   grant.local.write.weights = digest('substitute');

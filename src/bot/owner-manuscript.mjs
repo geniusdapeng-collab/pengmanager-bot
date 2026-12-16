@@ -33,7 +33,7 @@ export async function privateManuscript(host, action, clientOverride) {
   const { articleDesk: desk, manuscriptGrant: grant, dataDir, journalDir } = settings;
   requireScope(settings.mode === 'real' && ctx.role === 'owner' && core.health(ctx).ready && !settings.taskProviderQuota &&
     desk?.subscriptionOnly === true && grant?.pendingReview === true && grant.maxAdditionalMinor === 0 &&
-    grant.ownerId === ctx.actorId && ['write','review','read'].includes(action));
+    grant.ownerId === ctx.actorId && (['write','review','read'].includes(action) || (action === 'revise' && grant.local)));
   const { writer, reviewer: checker, sources } = desk;
   requireScope(writer !== checker && [writer,checker].every(v => /^gpt-[a-z0-9.-]{1,60}$/u.test(v)));
   const task = core.getTask(grant.taskId, ctx);

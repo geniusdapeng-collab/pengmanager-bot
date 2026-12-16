@@ -9,7 +9,7 @@ try {
   process.umask(0o077);
   const { BOT_CONFIG, BOT_OWNER_PASSWORD_HASH } = process.env;
   const action = process.argv[2];
-  if (!BOT_CONFIG || !BOT_OWNER_PASSWORD_HASH || process.argv.length !== 3 || !['write','read','review'].includes(action) ||
+  if (!BOT_CONFIG || !BOT_OWNER_PASSWORD_HASH || process.argv.length !== 3 || !['write','read','review','revise'].includes(action) ||
       process.env.BOT_RECOVERY || process.env.BOT_MODEL_KEY || process.env.BOT_NEWS_SITE_ORIGIN ||
       !await verifyAdminPassword(readFileSync(0, 'utf8').replace(/\r?\n$/u, ''), BOT_OWNER_PASSWORD_HASH)) {
     throw new Error('An explicit owner instruction is required.');

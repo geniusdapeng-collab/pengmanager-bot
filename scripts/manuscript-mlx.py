@@ -25,7 +25,23 @@ def main():
            (item.suffix == ".safetensors" and item != weights) for item in folder.iterdir()):
         raise ValueError("Unsupported model package")
     model, tokenizer = load(str(folder), lazy=True, tokenizer_config={"trust_remote_code": False})
-    messages = [{"role": "user", "content": job["prompt"]}]
+    prompts = job["prompt"]
+    if isinstance(prompts, str):
+        prompts = [prompts]
+    if not isinstance(prompts, list) or not 1 <= len(prompts) <= 16:
+        raise ValueError("Unexpected number of sections")
+    mx.random.seed(71)
+    sections = [generate(model, tokenizer, prompt) for prompt in prompts]
+    json.dump({
+        "weights": sha, "runtime": importlib.metadata.version("mlx-lm"),
+        "text": "\n\n".join(item["text"] for item in sections),
+        "usage": {key: sum(row[key] for row in sections) for key in ("input_tokens", "output_tokens")},
+        "sections": sections,
+    }, sys.stdout, ensure_ascii=False)
+
+
+def generate(model, tokenizer, prompt):
+    messages = [{"role": "user", "content": prompt}]
     tokens = tokenizer.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
     )
@@ -33,7 +49,6 @@ def main():
         tokens = tokens.input_ids
     if not tokens or len(tokens) > 16384:
         raise ValueError("Unexpected prompt length")
-    mx.random.seed(71)
     output = []
     for response in stream_generate(
         model, tokenizer, prompt=tokens, sampler=make_sampler(temp=0.35, top_p=0.9),
@@ -42,11 +57,8 @@ def main():
         output.append(response.text)
     if response.finish_reason != "stop":
         raise ValueError("Incomplete inference")
-    json.dump({
-        "weights": sha, "runtime": importlib.metadata.version("mlx-lm"),
-        "text": "".join(output), "usage": {"input_tokens": response.prompt_tokens,
-                                           "output_tokens": response.generation_tokens},
-    }, sys.stdout, ensure_ascii=False)
+    return {"text": "".join(output), "input_tokens": response.prompt_tokens,
+            "output_tokens": response.generation_tokens}
 
 
 if __name__ == "__main__":
