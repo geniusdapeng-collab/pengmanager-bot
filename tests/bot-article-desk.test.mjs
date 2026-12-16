@@ -11,6 +11,7 @@ import { articleSources, articleText, pinnedPages } from '../src/bot/article-evi
 import { checkAllowance, codexSubscription, subscriptionCalls } from '../src/bot/subscription.mjs';
 import { hash } from '../src/bot/core-store.mjs';
 import { digest } from '../src/bot/files.mjs';
+import { privateManuscript } from '../src/bot/owner-manuscript.mjs';
 
 const title = '项目进度检查';
 const url = 'https://docs.sample.org/guide';
@@ -107,8 +108,58 @@ async function setup(t, options = {}) {
   assert.equal(core.createTask(input, ctx).id, task.id);
   assert.throws(() => core.createTask({ ...input, title: 'changed' }, ctx), { code: 'IDEMPOTENCY_CONFLICT' });
   const pulse = () => Promise.all([host.daemon.drainOnce(), host.daemon.drainOnce()]);
-  return { pulse, calls, dataDir, task: () => core.getTask(task.id, ctx), costs: () => core.listCosts(ctx, mandate.id) };
+  return { host, pulse, calls, dataDir, task: () => core.getTask(task.id, ctx), costs: () => core.listCosts(ctx, mandate.id) };
 }
+
+integration('a separate owner-only reading copy keeps the original source hold and publication gates intact', async t => {
+  const run = await setup(t, { timeout: true });
+  await run.pulse();
+  const { host } = run;
+  const task = run.task(), [cost] = run.costs();
+  const snapshot = JSON.parse(readFileSync(join(run.dataDir, 'article-desk', 'pages-' + task.id + '.json')));
+  const grant = { taskId: task.id, taskKey: 'task-test', mandateId: task.mandateId, ownerId: host.ctx.actorId, originalCostId: cost.id,
+    originalLedgerHash: cost.requestHash, snapshotHash: hash(snapshot), pendingReview: true, maxAdditionalMinor: 0,
+    expiresAt: task.deadlineAt, write: true, review: false };
+  let executions = 0;
+  const client = {
+    async preflight() { return { plan: 'pro', creditsHash: 'fixed' }; },
+    async generate({ prompt, onThread, onCompletion }) {
+      executions++;
+      const thread = randomUUID();
+      const material = JSON.parse(prompt.split('\n').at(-1));
+      const value = material.criteria ? { decision: 'approve', rationale: 'example', findings:
+        Object.keys(material.criteria).map(criterion => ({ criterion, status: 'pass', reason: 'checked' })) }
+        : { body: '# ' + title + '\n\n' + '检查进度 [1]。'.repeat(40) + '\n' + url };
+      const text = JSON.stringify(value), usage = { input_tokens: 15, output_tokens: 10 };
+      onThread(thread);
+      onCompletion({ ...usage, thread, messageHash: digest(text) });
+      return { thread, messageId: 'a', text, usage };
+    },
+  };
+  for (const patch of [{ ownerId: 'another' }, { taskKey: 'other' }, { snapshotHash: 'other' },
+    { expiresAt: 0 }, { maxAdditionalMinor: 1 }, { write: false }]) {
+    host.settings.manuscriptGrant = { ...grant, ...patch };
+    await assert.rejects(privateManuscript(host, 'write', client));
+  }
+  assert.equal(executions, 0);
+  host.settings.manuscriptGrant = grant;
+  const copy = await privateManuscript(host, 'write', client);
+  assert.equal(copy.state, 'pending_review');
+  assert.equal(copy.publishable, false);
+  assert.equal(copy.contentHash, digest(copy.body));
+  assert.deepEqual(await privateManuscript(host, 'read', client), copy);
+  assert.deepEqual(await privateManuscript(host, 'write', client), copy);
+  await assert.rejects(privateManuscript(host, 'review', client));
+  assert.equal(executions, 1);
+  grant.review = true;
+  const checked = await privateManuscript(host, 'review', client);
+  assert.equal(checked.review.snapshotHash, copy.contentHash);
+  assert.equal(checked.sourceStatus, 'unapproved');
+  assert.equal(checked.publishable, false);
+  assert.equal(executions, 2);
+  assert.deepEqual(run.task(), task);
+  assert.deepEqual(run.costs(), [cost]);
+});
 
 integration('leased real pipeline with isolated provider doubles, duplicate pulses and one approved revision', async t => {
   const run = await setup(t, { reject: 'once' });
@@ -313,4 +364,106 @@ test('only a matching complete response survives a new client, without another m
   assert.deepEqual(await create()(...args), recovered);
   assert.equal(checked, 3);
   assert.equal(sent, 1);
+});
+
+async function localWritingCase(t) {
+  const run = await setup(t, { timeout: true });
+  await run.pulse();
+  const { host } = run;
+  const task = run.task(), [cost] = run.costs();
+  const snapshot = JSON.parse(readFileSync(join(run.dataDir, 'article-desk', 'pages-' + task.id + '.json')));
+  const grant = host.settings.manuscriptGrant = { taskId: task.id, taskKey: 'task-test', mandateId: task.mandateId,
+    ownerId: host.ctx.actorId, originalCostId: cost.id, originalLedgerHash: cost.requestHash, snapshotHash: hash(snapshot),
+    pendingReview: true, maxAdditionalMinor: 0, expiresAt: task.deadlineAt, write: true, review: true };
+  let parentRequestHash;
+  await assert.rejects(privateManuscript(host, 'write', {
+    async preflight() { return { plan: 'pro', creditsHash: 'fixed' }; },
+    async generate({ prompt, schema, model, onThread, trace }) {
+      parentRequestHash = hash({ provider: 'codex-chatgpt-subscription', prompt, schema, model });
+      trace.errorCategory = 'transport';
+      trace.thread = randomUUID();
+      onThread(trace.thread);
+      throw new Error('transport');
+    },
+  }), { code: 'ORIGINAL_COST_RECONCILIATION_REQUIRED' });
+  grant.local = { parentRequestHash, offlineOnly: true,
+    write: { model: 'local/editor', weights: digest('editor') }, review: { model: 'local/reader', weights: digest('reader') } };
+  return { run, host, grant, task, cost };
+}
+
+integration('owner can bind an offline reading copy to a failed writer without replaying either remote call', async t => {
+  const { run, host, grant, task, cost } = await localWritingCase(t);
+  const local = grant.local;
+  const calls = [];
+  const client = { async offline({ weights, prompt }) {
+    calls.push(weights);
+    const writing = weights === local.write.weights;
+    if (!writing) assert.ok(prompt.includes('检查进度'));
+    return { weights, runtime: 'test', usage: { input_tokens: 80, output_tokens: 20 },
+      text: writing ? '检查进度 [1]。'.repeat(45) : '需要核对进度' };
+  } };
+  for (const change of [{ offlineOnly: false }, { review: local.write }, { parentRequestHash: 'different' }]) {
+    grant.local = { ...local, ...change };
+    await assert.rejects(privateManuscript(host, 'write', client), { code: 'LOCAL_MANUSCRIPT_BLOCKED' });
+  }
+  grant.local = local;
+  await assert.rejects(privateManuscript(host, 'read', client));
+  assert.equal(calls.length, 0);
+  const results = await Promise.allSettled([privateManuscript(host, 'write', client), privateManuscript(host, 'write', client)]);
+  const copy = results.find(r => r.status === 'fulfilled').value;
+  assert.equal(copy.contentHash, digest(copy.body));
+  assert.equal(copy.author.incrementalMinor, 0);
+  assert.equal(copy.dataMode, 'real');
+  assert.equal(copy.publishable, false);
+  assert.deepEqual(await privateManuscript(host, 'read', client), copy);
+  const checked = await privateManuscript(host, 'review', client);
+  assert.equal(checked.review.snapshotHash, copy.contentHash);
+  assert.equal(checked.review.advisoryOnly, true);
+  assert.equal(checked.sourceStatus, 'unapproved');
+  assert.deepEqual(await privateManuscript(host, 'review', client), checked);
+  const revisions = local.revisions = [{ base: copy.contentHash, feedback: 'Explain what to check in more detail.',
+    sections: [{ instruction: 'Explain the status to the owner.', format: 'paragraph', sources: [[1,1]] },
+      { instruction: 'Provide a short instruction.', format: 'quote', sources: [] }] }];
+  let batches = 0;
+  const batch = { async offline({ weights, prompt }) {
+    batches++;
+    const sections = prompt.map((_, i) => ({ text: '检查时间线和状态。'.repeat(42) + i + batches, input_tokens: 23, output_tokens: 14 }));
+    return { weights, runtime: 'test', usage: { input_tokens: sections.length * 23, output_tokens: sections.length * 14 },
+      text: sections.map(row => row.text).join('\n\n'), sections };
+  } };
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  grant.revise = true;
+  revisions[0].base = 'changed';
+  await assert.rejects(privateManuscript(host, 'revise', batch));
+  revisions[0].base = copy.contentHash;
+  const revised = await privateManuscript(host, 'revise', batch);
+  assert.equal(revised.priorHash, copy.contentHash);
+  assert.equal(revised.publishable, false);
+  assert.equal(revised.contentHash, digest(revised.body));
+  assert.deepEqual(await privateManuscript(host, 'read', batch), revised);
+  const revisedReview = await privateManuscript(host, 'review', batch);
+  assert.equal(revisedReview.review.snapshotHash, revised.contentHash);
+  assert.equal(revisedReview.review.sections.length, 2);
+  revisions.push({ base: revised.contentHash, feedback: 'Shorten the quote to one line.',
+    sections: [{ keep: true }, { instruction: 'Use a one line quote.', format: 'quote', sources: [] }] });
+  const finalCopy = await privateManuscript(host, 'revise', batch);
+  assert.deepEqual(finalCopy.parts[0], revised.parts[0]);
+  assert.equal(finalCopy.review, null);
+  assert.equal(batches, 3);
+  assert.deepEqual(await privateManuscript(host, 'read', batch), finalCopy);
+  assert.deepEqual(run.task(), task);
+  assert.deepEqual(run.costs(), [cost]);
+  grant.local.write.weights = digest('substitute');
+  await assert.rejects(privateManuscript(host, 'read', client));
+  assert.deepEqual(calls, [digest('editor'),digest('reader')]);
+});
+
+integration('a failed offline invocation is never relaunched by retry or read', async t => {
+  const { host, run, cost } = await localWritingCase(t);
+  let count = 0;
+  const client = { offline() { count++; throw Object.assign(new Error('timeout'), { code: 'LOCAL_MODEL_TIMEOUT' }); } };
+  await assert.rejects(privateManuscript(host, 'write', client), { code: 'LOCAL_MODEL_TIMEOUT' });
+  for (const action of ['read','write','review']) await assert.rejects(privateManuscript(host, action, client));
+  assert.equal(count, 1);
+  assert.deepEqual(run.costs(), [cost]);
 });
