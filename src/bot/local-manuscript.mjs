@@ -22,7 +22,7 @@ function offline({ python, directory, weights, prompt, home }) {
   }
   const result = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)', python, '-I', script], {
     env: { PATH: '/usr/bin:/bin', HOME: home, HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', TOKENIZERS_PARALLELISM: 'false' },
-    input: JSON.stringify({ directory, weights, prompt }), cwd: home, timeout: 480000, killSignal: 'SIGKILL',
+    input: JSON.stringify({ directory, weights, prompt }), cwd: home, timeout: 1800000, killSignal: 'SIGKILL',
     maxBuffer: 512 * 1024, encoding: 'utf8',
   });
   if (result.error || result.status !== 0) {
@@ -70,7 +70,7 @@ export async function localManuscript({ grant, material, root, get, save, read, 
     const intent = get(prefix + 'intent');
     let wire = read(prefix + 'response');
     if (!intent && !wire && !get(prefix + 'complete')) {
-      check(action === role && grant[role] === true && !read('private-copy') === (role === 'write'));
+      check(action === role && grant[role] === true && Boolean(read('private-copy')) === (role === 'review'));
       eligible();
       const nonce = randomUUID();
       save(prefix + 'intent', { ...binding, requestHash, nonce });
@@ -97,7 +97,9 @@ export async function localManuscript({ grant, material, root, get, save, read, 
     return { ...binding, requestHash, invocationId: wire.nonce, evidenceRef: hash(wire), runtime: result.runtime,
       usage: result.usage, text: result.text };
   }
-  const { text, ...author } = await perform('write', editor + '\n' + json(material), grant.snapshotHash);
+  const brief = local.brief ?? '';
+  check(typeof brief === 'string' && brief.length <= 1600 && !editorialSensitiveFindings(brief).length);
+  const { text, ...author } = await perform('write', editor + '\n' + json(material) + '\n' + brief, grant.snapshotHash);
   const links = material.pages.map(({ url }, i) => '[' + (i + 1) + '] ' + url);
   const body = '# ' + material.title + '\n\n' + text + '\n\n## 资料来源\n\n' + links.join('\n\n') + '\n';
   check(text.length >= 300 && body.length <= 24000 && links.every((_,i) => text.includes('[' + (i + 1) + ']')));
