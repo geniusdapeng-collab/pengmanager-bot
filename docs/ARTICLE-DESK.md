@@ -46,3 +46,27 @@
 2. [客户端事件](https://learn.chatgpt.com/docs/non-interactive-mode)到达时分别写入 thread- 和 completion- 记录。前者保留线程号，后者保留消息摘要和用量数字。退出异常时检查 failure- 文件的阶段、错误类别、退出码和信号。标准错误仅分类，诊断不保存其原文和部分回复。客户端明确标为 warning 的提示可以继续接收同一轮结果。实际错误、意外工具调用、异常退出和用量缺失仍然阻断。进程被强制中止或磁盘不可写时可能只有部分记录。
 3. 仅 call- 文件包含完整私有回复。若后续额度核验中断，allowance-failure- 额外绑定该回复的摘要。已获授权的同一步骤再次进入调用层时，核对原订单、输入、回复、线程和限额后才能复用。已结算的原单直接核对账本凭证。诊断文件不能当作审核决定，不会自动解锁待对账任务。
 4. 缺少原回复时，保留预占、日志卷和任务库。按原线程和时间向获准的供应商对账渠道核对完整结果及用量，或获取可验证的未执行证明。仅本地派发标记、客户端警告、窗口百分比或线程号均不能证明实际用量。不要编辑数据库、补造文件、重发或改用新任务。临时会话不保证有可回读的客户端历史。
+
+## 所有者单独委托的待审私稿
+
+当来源审核的唯一预占仍待对账，且编辑尚未启动时，所有者可以单独要求在该任务的冻结材料上起草一份阅读稿。该入口只供单用户工作站所有者本人使用，不作为多人服务。它不会批准来源、产生公开事实、解锁交办任务或触发发布。阅读稿始终带有 pending_review、sourceStatus 为 unapproved、publishable 为 false。默认的任务入口和发布规则不变。
+
+先停止专用宿主。保留同一个正式数据目录、原独立日志卷、工作区和项目。使用原来受控的 BOT_CONFIG 和 BOT_OWNER_PASSWORD_HASH，从标准输入提供所有者密码。不要把密码写入命令行。仅在所有者另行明确委托和订阅内零增量费用的前提下，在专用配置中增加 manuscriptGrant。
+
+|字段|取值|
+|---|---|
+|taskId、taskKey、mandateId、ownerId|原交办、原始幂等键、原委托和原所有者|
+|originalCostId、originalLedgerHash|来源待对账的成本编号和账本 requestHash|
+|snapshotHash|用 core-store 的 hash 对原 pages 记录对象计算的摘要，包含原任务、政策、页面和逐字摘录|
+|expiresAt、pendingReview、maxAdditionalMinor|不晚于任务截止的毫秒时间戳、true、0|
+|write、review、revise|分别明确启用撰写、独立审读、离线修订。未授权项设为 false|
+
+运行 `node scripts/bot-manuscript.mjs write` 只执行编辑岗位。把命令末尾的 write 换成 read 即可核对存稿，换成 review 可单独审读当前版。输出包含私密正文和回执，只可存入所有者私密目录。read 不调度模型。订阅编辑和审读使用原配置中的不同模型。订阅请求有意图却无完整回执时禁止重发。先按上节查单，保留独立卷上该任务的意图、线程、终态和错误记录。失败只记录实际收到的字段。
+
+### 订阅编辑通信中断后的本机选项
+
+当且仅当订阅编辑已有匹配的通信异常和线程记录，未收到终态或完整回复，所有者另行授权离线撰写时，才可增加 manuscriptGrant.local。离线任务不向订阅方发请求，也不修改原订单。该选项依赖可运行 [MLX LM](https://pypi.org/project/mlx-lm/) 的 Apple Silicon 工作站、本机隔离的 Python 环境、已获准的两套本地权重和可用的 macOS 断网沙盒。模型和可执行文件由工作站所有者维护。使用前对照可信来源核对模型包内每个文件、许可和运行环境。程序还会逐次校验单个 model.safetensors 的 SHA-256，不加载远程代码，不下载模型。
+
+1. local.offlineOnly 设为 true，parentRequestHash 指向订阅编辑原意图的 requestHash，python 为解释器绝对路径。local.write 与 local.review 分别提供 model、directory 和 weights，依次为模型标识、模型目录绝对路径和权重 SHA-256。两个模型标识及权重摘要必须不同。可选 brief 限 1600 字符。执行 write 后，原始回复与标题、来源组成的正文分别保存。
+2. 发现问题时，在 local.revisions 末尾追加一项。base 为前版 contentHash，feedback 为 10 至 2000 字符的编辑意见。sections 按顺序列出 1 至 16 段，每段提供 format（paragraph、heading 或 quote）、instruction（10 至 1200 字符的修订要求）和 sources（从 1 开始的页号、摘录号二元组数组）。纯示例的数组留空。修订仅生成段落，BOT 根据引用补上来源编号。第二次修订可用 `{"keep":true}` 原样保留上一版相同位置的段落。最多两次，旧记录不覆盖。使用 revise 运行，随后用 read 复核。
+3. 对修订稿使用 review 按段独立审读，核对 review.snapshotHash 与正文 contentHash。审读意见只供参考，不能充当来源审核、正式批准或结算依据。保留各版配置，旧版可以用对应的配置读取。改变已绑定的指令、权重或材料时停止。失败或回执不完整时检查原记录，禁止删单后重发。
