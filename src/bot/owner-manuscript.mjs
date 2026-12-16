@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { fail, hash, json } from './core-store.mjs';
 import { digest, openIntentJournal, privateDirectory, putRecord, readRecord } from './files.mjs';
 import { pinnedPages } from './article-evidence.mjs';
+import { localManuscript } from './local-manuscript.mjs';
 import { codexSubscription } from './subscription.mjs';
 import { editorialSensitiveFindings } from '../domain/editorial.mjs';
 import { parseStrictJson } from '../domain/strict-json.mjs';
@@ -120,6 +121,11 @@ export async function privateManuscript(host, action, clientOverride) {
       fail(409, 'ORIGINAL_COST_RECONCILIATION_REQUIRED', 'Check the original private manuscript request.');
     }
     return fetchResult(role);
+  }
+  if (grant.local) {
+    const result = await localManuscript({ grant, material, root, get, save, read, eligible, action,
+      generate: clientOverride?.offline });
+    return { ...result, taskState: task.state, originalCostId: grant.originalCostId, dataMode: 'real' };
   }
   let edit = fetchResult('write');
   if (!edit && action === 'write') edit = await run('write', writer, instructions + '\n' + json(material), manuscript);

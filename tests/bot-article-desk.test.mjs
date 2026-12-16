@@ -11,7 +11,7 @@ import { articleSources, articleText, pinnedPages } from '../src/bot/article-evi
 import { checkAllowance, codexSubscription, subscriptionCalls } from '../src/bot/subscription.mjs';
 import { hash } from '../src/bot/core-store.mjs';
 import { digest } from '../src/bot/files.mjs';
-import { privateManuscript } from '../src/bot/private-manuscript.mjs';
+import { privateManuscript } from '../src/bot/owner-manuscript.mjs';
 
 const title = '项目进度检查';
 const url = 'https://docs.sample.org/guide';
@@ -364,4 +364,76 @@ test('only a matching complete response survives a new client, without another m
   assert.deepEqual(await create()(...args), recovered);
   assert.equal(checked, 3);
   assert.equal(sent, 1);
+});
+
+async function localWritingCase(t) {
+  const run = await setup(t, { timeout: true });
+  await run.pulse();
+  const { host } = run;
+  const task = run.task(), [cost] = run.costs();
+  const snapshot = JSON.parse(readFileSync(join(run.dataDir, 'article-desk', 'pages-' + task.id + '.json')));
+  const grant = host.settings.manuscriptGrant = { taskId: task.id, taskKey: 'task-test', mandateId: task.mandateId,
+    ownerId: host.ctx.actorId, originalCostId: cost.id, originalLedgerHash: cost.requestHash, snapshotHash: hash(snapshot),
+    pendingReview: true, maxAdditionalMinor: 0, expiresAt: task.deadlineAt, write: true, review: true };
+  let parentRequestHash;
+  await assert.rejects(privateManuscript(host, 'write', {
+    async preflight() { return { plan: 'pro', creditsHash: 'fixed' }; },
+    async generate({ prompt, schema, model, onThread, trace }) {
+      parentRequestHash = hash({ provider: 'codex-chatgpt-subscription', prompt, schema, model });
+      trace.errorCategory = 'transport';
+      trace.thread = randomUUID();
+      onThread(trace.thread);
+      throw new Error('transport');
+    },
+  }), { code: 'ORIGINAL_COST_RECONCILIATION_REQUIRED' });
+  grant.local = { parentRequestHash, offlineOnly: true,
+    write: { model: 'local/editor', weights: digest('editor') }, review: { model: 'local/reader', weights: digest('reader') } };
+  return { run, host, grant, task, cost };
+}
+
+integration('owner can bind an offline reading copy to a failed writer without replaying either remote call', async t => {
+  const { run, host, grant, task, cost } = await localWritingCase(t);
+  const local = grant.local;
+  const calls = [];
+  const client = { async offline({ weights, prompt }) {
+    calls.push(weights);
+    const writing = weights === local.write.weights;
+    if (!writing) assert.ok(prompt.includes('检查进度'));
+    return { weights, runtime: 'test', usage: { input_tokens: 80, output_tokens: 20 },
+      text: writing ? '检查进度 [1]。'.repeat(45) : '需要核对进度' };
+  } };
+  for (const change of [{ offlineOnly: false }, { review: local.write }, { parentRequestHash: 'different' }]) {
+    grant.local = { ...local, ...change };
+    await assert.rejects(privateManuscript(host, 'write', client), { code: 'LOCAL_MANUSCRIPT_BLOCKED' });
+  }
+  grant.local = local;
+  await assert.rejects(privateManuscript(host, 'read', client));
+  assert.equal(calls.length, 0);
+  const results = await Promise.allSettled([privateManuscript(host, 'write', client), privateManuscript(host, 'write', client)]);
+  const copy = results.find(r => r.status === 'fulfilled').value;
+  assert.equal(copy.contentHash, digest(copy.body));
+  assert.equal(copy.author.incrementalMinor, 0);
+  assert.equal(copy.dataMode, 'real');
+  assert.equal(copy.publishable, false);
+  assert.deepEqual(await privateManuscript(host, 'read', client), copy);
+  const checked = await privateManuscript(host, 'review', client);
+  assert.equal(checked.review.snapshotHash, copy.contentHash);
+  assert.equal(checked.review.advisoryOnly, true);
+  assert.equal(checked.sourceStatus, 'unapproved');
+  assert.deepEqual(await privateManuscript(host, 'review', client), checked);
+  assert.deepEqual(run.task(), task);
+  assert.deepEqual(run.costs(), [cost]);
+  grant.local.write.weights = digest('substitute');
+  await assert.rejects(privateManuscript(host, 'read', client));
+  assert.deepEqual(calls, [digest('editor'),digest('reader')]);
+});
+
+integration('a failed offline invocation is never relaunched by retry or read', async t => {
+  const { host, run, cost } = await localWritingCase(t);
+  let count = 0;
+  const client = { offline() { count++; throw Object.assign(new Error('timeout'), { code: 'LOCAL_MODEL_TIMEOUT' }); } };
+  await assert.rejects(privateManuscript(host, 'write', client), { code: 'LOCAL_MODEL_TIMEOUT' });
+  for (const action of ['read','write','review']) await assert.rejects(privateManuscript(host, action, client));
+  assert.equal(count, 1);
+  assert.deepEqual(run.costs(), [cost]);
 });

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createBotHost } from '../src/bot/host.mjs';
 import { loadSettings } from '../src/bot/settings.mjs';
-import { privateManuscript } from '../src/bot/private-manuscript.mjs';
+import { privateManuscript } from '../src/bot/owner-manuscript.mjs';
 import { verifyAdminPassword } from '../src/security/admin-auth.mjs';
 
 let host;
