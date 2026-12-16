@@ -11,6 +11,7 @@ import { articleSources, articleText, pinnedPages } from '../src/bot/article-evi
 import { checkAllowance, codexSubscription, subscriptionCalls } from '../src/bot/subscription.mjs';
 import { hash } from '../src/bot/core-store.mjs';
 import { digest } from '../src/bot/files.mjs';
+import { privateManuscript } from '../src/bot/private-manuscript.mjs';
 
 const title = '项目进度检查';
 const url = 'https://docs.sample.org/guide';
@@ -107,8 +108,58 @@ async function setup(t, options = {}) {
   assert.equal(core.createTask(input, ctx).id, task.id);
   assert.throws(() => core.createTask({ ...input, title: 'changed' }, ctx), { code: 'IDEMPOTENCY_CONFLICT' });
   const pulse = () => Promise.all([host.daemon.drainOnce(), host.daemon.drainOnce()]);
-  return { pulse, calls, dataDir, task: () => core.getTask(task.id, ctx), costs: () => core.listCosts(ctx, mandate.id) };
+  return { host, pulse, calls, dataDir, task: () => core.getTask(task.id, ctx), costs: () => core.listCosts(ctx, mandate.id) };
 }
+
+integration('a separate owner-only reading copy keeps the original source hold and publication gates intact', async t => {
+  const run = await setup(t, { timeout: true });
+  await run.pulse();
+  const { host } = run;
+  const task = run.task(), [cost] = run.costs();
+  const snapshot = JSON.parse(readFileSync(join(run.dataDir, 'article-desk', 'pages-' + task.id + '.json')));
+  const grant = { taskId: task.id, taskKey: 'task-test', mandateId: task.mandateId, ownerId: host.ctx.actorId, originalCostId: cost.id,
+    originalLedgerHash: cost.requestHash, snapshotHash: hash(snapshot), pendingReview: true, maxAdditionalMinor: 0,
+    expiresAt: task.deadlineAt, write: true, review: false };
+  let executions = 0;
+  const client = {
+    async preflight() { return { plan: 'pro', creditsHash: 'fixed' }; },
+    async generate({ prompt, onThread, onCompletion }) {
+      executions++;
+      const thread = randomUUID();
+      const material = JSON.parse(prompt.split('\n').at(-1));
+      const value = material.criteria ? { decision: 'approve', rationale: 'example', findings:
+        Object.keys(material.criteria).map(criterion => ({ criterion, status: 'pass', reason: 'checked' })) }
+        : { body: '# ' + title + '\n\n' + '检查进度 [1]。'.repeat(40) + '\n' + url };
+      const text = JSON.stringify(value), usage = { input_tokens: 15, output_tokens: 10 };
+      onThread(thread);
+      onCompletion({ ...usage, thread, messageHash: digest(text) });
+      return { thread, messageId: 'a', text, usage };
+    },
+  };
+  for (const patch of [{ ownerId: 'another' }, { taskKey: 'other' }, { snapshotHash: 'other' },
+    { expiresAt: 0 }, { maxAdditionalMinor: 1 }, { write: false }]) {
+    host.settings.manuscriptGrant = { ...grant, ...patch };
+    await assert.rejects(privateManuscript(host, 'write', client));
+  }
+  assert.equal(executions, 0);
+  host.settings.manuscriptGrant = grant;
+  const copy = await privateManuscript(host, 'write', client);
+  assert.equal(copy.state, 'pending_review');
+  assert.equal(copy.publishable, false);
+  assert.equal(copy.contentHash, digest(copy.body));
+  assert.deepEqual(await privateManuscript(host, 'read', client), copy);
+  assert.deepEqual(await privateManuscript(host, 'write', client), copy);
+  await assert.rejects(privateManuscript(host, 'review', client));
+  assert.equal(executions, 1);
+  grant.review = true;
+  const checked = await privateManuscript(host, 'review', client);
+  assert.equal(checked.review.snapshotHash, copy.contentHash);
+  assert.equal(checked.sourceStatus, 'unapproved');
+  assert.equal(checked.publishable, false);
+  assert.equal(executions, 2);
+  assert.deepEqual(run.task(), task);
+  assert.deepEqual(run.costs(), [cost]);
+});
 
 integration('leased real pipeline with isolated provider doubles, duplicate pulses and one approved revision', async t => {
   const run = await setup(t, { reject: 'once' });
